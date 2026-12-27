@@ -167,7 +167,24 @@ class SyncQueue {
     }
   }
 
-  /// Eine Änderung nach erfolgreichem Sync entfernen (per UID).
+  /// Die ausstehende Änderung einer Aufgabe – null, wenn nichts aussteht.
+  AusstehendeAenderung? eintragFuer(String uid) {
+    final index = _indexVon(uid);
+    return index >= 0 ? _liste[index] : null;
+  }
+
+  /// Genau DIESEN Eintrag nach erfolgreichem Senden entfernen. Wurde er
+  /// inzwischen durch eine neuere Änderung ersetzt, bleibt die neuere stehen
+  /// (sonst ginge sie verloren).
+  void bestaetige(AusstehendeAenderung gesendet) =>
+      _liste.removeWhere((a) => identical(a, gesendet));
+
+  /// Alle Einträge entfernen, auf die [test] zutrifft (z.B. wenn die ganze
+  /// Liste gelöscht wurde).
+  void entferneWo(bool Function(AusstehendeAenderung) test) =>
+      _liste.removeWhere(test);
+
+  /// Ausstehende Änderung einer Aufgabe verwerfen (per UID).
   void entferne(String uid) => _liste.removeWhere((a) => a.uid == uid);
 
   void leeren() => _liste.clear();

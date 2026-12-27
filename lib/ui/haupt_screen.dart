@@ -1,5 +1,5 @@
 import 'package:caldav/caldav.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
@@ -201,7 +201,7 @@ class _DreiSpaltenState extends State<_DreiSpalten> {
           ),
           _AktualisierenIntent: CallbackAction<_AktualisierenIntent>(
             onInvoke: (_) {
-              _app.aufgabenNeuLaden();
+              _app.aktualisieren();
               return null;
             },
           ),

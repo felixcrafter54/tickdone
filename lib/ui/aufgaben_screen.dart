@@ -1,6 +1,6 @@
 import 'package:caldav/caldav.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
@@ -440,7 +440,7 @@ class _AufgabenScreenState extends State<AufgabenScreen> {
         IconButton(
           icon: const Icon(Icons.refresh),
           tooltip: 'Aktualisieren',
-          onPressed: () => context.read<AppState>().aufgabenNeuLaden(),
+          onPressed: () => context.read<AppState>().aktualisieren(),
         ),
       ],
     );
@@ -468,7 +468,10 @@ class _AufgabenScreenState extends State<AufgabenScreen> {
             _OfflineHinweis(),
           // Hinweis auf offline gesammelte, noch nicht gespeicherte Änderungen.
           if (appState.ausstehendeAnzahl > 0)
-            _AusstehendHinweis(anzahl: appState.ausstehendeAnzahl),
+            _AusstehendHinweis(
+              anzahl: appState.ausstehendeAnzahl,
+              offline: appState.offline,
+            ),
           // Dünne Anzeige oben, während im Hintergrund gesynct wird.
           if (appState.aufgabenLaden || appState.speichertGerade)
             const LinearProgressIndicator(minHeight: 2),
@@ -482,7 +485,7 @@ class _AufgabenScreenState extends State<AufgabenScreen> {
             ),
           Expanded(
             child: RefreshIndicator(
-              onRefresh: () => context.read<AppState>().aufgabenNeuLaden(),
+              onRefresh: () => context.read<AppState>().aktualisieren(),
               child: aufgaben.isEmpty
                   ? ListView(
                       children: [
@@ -810,9 +813,10 @@ class _OfflineHinweis extends StatelessWidget {
 /// Dezenter Hinweis, dass Offline-Änderungen auf die Synchronisierung warten,
 /// mit Button zum sofortigen erneuten Versuch.
 class _AusstehendHinweis extends StatelessWidget {
-  const _AusstehendHinweis({required this.anzahl});
+  const _AusstehendHinweis({required this.anzahl, required this.offline});
 
   final int anzahl;
+  final bool offline;
 
   @override
   Widget build(BuildContext context) {
@@ -827,9 +831,10 @@ class _AusstehendHinweis extends StatelessWidget {
             const SizedBox(width: 8),
             Expanded(
               child: Text(
-                anzahl == 1
-                    ? '1 Änderung wartet auf Synchronisierung'
-                    : '$anzahl Änderungen warten auf Synchronisierung',
+                (offline ? 'Offline – ' : '') +
+                    (anzahl == 1
+                        ? '1 Änderung wartet auf Synchronisierung'
+                        : '$anzahl Änderungen warten auf Synchronisierung'),
                 style: TextStyle(color: farben.textGedimmt, fontSize: 13),
               ),
             ),

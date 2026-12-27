@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:caldav/caldav.dart';
-import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 
 import '../models/aufgabe.dart';
@@ -89,32 +88,24 @@ class AppState extends ChangeNotifier {
   /// Änderungen, die (noch) nicht zum Server geschrieben werden konnten.
   /// Wird beim Start aus dem Cache geladen und online abgearbeitet.
   SyncQueue _queue = SyncQueue();
-  bool _syncLaeuft = false;
+
+  /// Der laufende Sync – null, wenn keiner läuft.
+  Future<void>? _laufenderSync;
+
+  /// Während eines Syncs kam eine weitere Anforderung (noch ein Durchgang).
+  bool _syncErneut = false;
 
   /// Anzahl ausstehender Offline-Änderungen (für die Sync-Anzeige).
   int get ausstehendeAnzahl => _queue.anzahl;
 
   /// Ausstehende Änderungen jetzt zum Server schreiben (z.B. per Retry-Button
   /// oder wenn die Verbindung zurück ist).
-  Future<void> synchronisiereJetzt() => _synchronisiere();
+  Future<void> synchronisiereJetzt() =>
+      istVerbunden ? _synchronisiere() : aktualisieren();
 
   /// Ob eine Änderung ein Verbindungsproblem ist (dann offline vormerken)
   /// oder eine echte Server-Ablehnung (dann zusätzlich Hinweis zeigen).
-  ///
-  /// Deckt beide Plattformen ab:
-  /// - Native App: DNS-/Verbindungsfehler ("Failed host lookup") → keine
-  ///   Antwort → response == null.
-  /// - Web hinter dem nginx-Reverse-Proxy: erreicht der Proxy den CalDAV-Server
-  ///   nicht, kommt 502/503/504 zurück; ein abgebrochener Browser-XHR gibt 0.
-  bool _istNetzwerkfehler(Object fehler) {
-    if (fehler is DioException) {
-      final status = fehler.response?.statusCode;
-      if (status == null) return true;
-      return status == 0 || status == 502 || status == 503 || status == 504;
-    }
-    if (fehler is StateError) return true; // z.B. "Nicht verbunden"
-    return false;
-  }
+  bool _istNetzwerkfehler(Object fehler) => istVerbindungsfehler(fehler);
 
   /// Änderung vormerken und persistieren, dann neu zeichnen (für die Anzeige).
   Future<void> _merkeVor(void Function() aenderung) async {
@@ -124,35 +115,67 @@ class AppState extends ChangeNotifier {
   }
 
   /// Ausstehende Änderungen der Reihe nach zum Server schreiben. Läuft nur
-  /// einmal gleichzeitig. Es wird NIE ein Eintrag verworfen (kein Datenverlust):
-  /// bei Verbindungsproblemen wird abgebrochen (gesamter Rest bleibt für
-  /// später), bei anderen Fehlern bleibt der Eintrag erhalten und die übrigen
-  /// werden weiter versucht.
-  Future<void> _synchronisiere() async {
-    if (_syncLaeuft || !istVerbunden || _queue.istLeer) return;
-    _syncLaeuft = true;
+  /// einmal gleichzeitig; kommt währenddessen eine weitere Anforderung, folgt
+  /// ein zusätzlicher Durchgang. Es wird NIE ein Eintrag verworfen (kein
+  /// Datenverlust): bei Verbindungsproblemen wird abgebrochen (gesamter Rest
+  /// bleibt für später), bei anderen Fehlern bleibt der Eintrag erhalten und
+  /// die übrigen werden weiter versucht.
+  Future<void> _synchronisiere() {
+    if (!istVerbunden || _queue.istLeer) return Future.value();
+    final laufend = _laufenderSync;
+    if (laufend != null) {
+      _syncErneut = true;
+      return laufend;
+    }
+    return _laufenderSync = _syncAusfuehren();
+  }
+
+  Future<void> _syncAusfuehren() async {
     _speichernBegonnen();
     try {
-      for (final aenderung in _queue.ausstehend) {
-        try {
-          await _verarbeiteAenderung(aenderung);
-          _queue.entferne(aenderung.uid);
-          await _cache.speichereQueue(_queue);
-          notifyListeners();
-        } catch (fehler) {
-          // Bei Verbindungsproblem ganz abbrechen – die Verbindung ist weg,
-          // der komplette Rest wird später erneut versucht.
-          if (_istNetzwerkfehler(fehler)) break;
-          // Anderer Fehler: Eintrag NICHT verwerfen (Daten bleiben erhalten),
-          // Hinweis zeigen und mit den übrigen weitermachen.
-          aufgabenFehler =
-              'Synchronisieren einer Änderung fehlgeschlagen: '
-              '${_lesbareMeldung(fehler)}';
-        }
-      }
+      do {
+        _syncErneut = false;
+        await _syncDurchgang();
+        // Auch nach einem Verbindungsproblem: Die neue Anforderung kann
+        // gerade bedeuten, dass das Netz zurück ist.
+      } while (_syncErneut);
     } finally {
-      _syncLaeuft = false;
+      // Ohne await nach der Schleifenprüfung, damit keine Anforderung
+      // dazwischen verloren geht.
+      _laufenderSync = null;
       _speichernBeendet();
+      // Neuer Stand (ETags, iCal) muss auch einen Neustart überleben.
+      unawaited(_speichereSnapshot());
+    }
+  }
+
+  /// Ein Durchgang über die Queue; bricht ab, wenn die Verbindung weg ist.
+  Future<void> _syncDurchgang() async {
+    for (final uid in [for (final a in _queue.ausstehend) a.uid]) {
+      try {
+        // In der Kette der UID: So läuft nie gleichzeitig ein direktes
+        // Speichern oder Löschen derselben Aufgabe.
+        await _inKette(uid, () async {
+          // Erst JETZT lesen – der Eintrag kann sich beim Warten geändert
+          // haben oder schon erledigt sein.
+          final aenderung = _queue.eintragFuer(uid);
+          if (aenderung == null) return;
+          await _verarbeiteAenderung(aenderung);
+          offline = false;
+          await _merkeVor(() => _queue.bestaetige(aenderung));
+        });
+      } catch (fehler) {
+        // Bei Verbindungsproblem ganz abbrechen – die Verbindung ist weg,
+        // der komplette Rest wird später erneut versucht.
+        if (_istNetzwerkfehler(fehler)) {
+          offline = true;
+          return;
+        }
+        // Anderer Fehler: Eintrag NICHT verwerfen (Daten bleiben erhalten),
+        // Hinweis zeigen und mit den übrigen weitermachen.
+        aufgabenFehler = 'Synchronisieren einer Änderung fehlgeschlagen: '
+            '${_lesbareMeldung(fehler)}';
+      }
     }
   }
 
@@ -169,6 +192,45 @@ class AppState extends ChangeNotifier {
       ifNoneMatch: aenderung.neu,
     );
     _ersetzeAufgabe(gespeichert);
+  }
+
+  /// Ob eine Ressource direkt in dieser Liste liegt. Verglichen werden die
+  /// dekodierten Pfade, weil Server z.B. "@" als "%40" zurückliefern.
+  static bool _liegtIn(String href, Calendar liste) {
+    final datei = Uri.parse(href).pathSegments;
+    final ordner =
+        liste.href.pathSegments.where((s) => s.isNotEmpty).toList();
+    return datei.length == ordner.length + 1 &&
+        listEquals(datei.sublist(0, ordner.length), ordner);
+  }
+
+  /// Legt die ausstehenden Änderungen über einen geladenen Stand (Server oder
+  /// Snapshot). Ohne das zeigte die App alte Daten, und die nächste
+  /// Bearbeitung würde die noch nicht gesendete Änderung überschreiben.
+  List<Aufgabe> _mitAusstehenden(Calendar liste, List<Aufgabe> geladen) {
+    final ergebnis = List<Aufgabe>.from(geladen);
+    for (final a in _queue.ausstehend) {
+      if (!_liegtIn(a.href, liste)) continue;
+      if (a.art == AenderungsArt.loeschen) {
+        ergebnis.removeWhere((x) => x.uid == a.uid);
+        continue;
+      }
+      final Aufgabe? lokal;
+      try {
+        lokal = Aufgabe.ausICalendar(a.ical!,
+            etag: a.ifMatch, href: Uri.parse(a.href));
+      } catch (_) {
+        continue; // Unlesbarer Eintrag: geladenen Stand zeigen.
+      }
+      if (lokal == null) continue;
+      final index = ergebnis.indexWhere((x) => x.uid == a.uid);
+      if (index >= 0) {
+        ergebnis[index] = lokal;
+      } else {
+        ergebnis.add(lokal);
+      }
+    }
+    return ergebnis;
   }
 
   // ---- Einstellungen ----
@@ -230,32 +292,96 @@ class AppState extends ChangeNotifier {
   /// falls die automatische Anmeldung scheitert).
   Zugang? gespeicherterZugang;
 
-  /// Beim Start EINMAL versuchen, mit gespeicherten Zugangsdaten anzumelden.
+  /// Aktuelle Ansicht auffrischen (Aktualisieren-Knopf, Pull-to-Refresh, Netz
+  /// wieder da). Startete die App offline, gibt es noch keine Verbindung –
+  /// dann wird die Anmeldung nachgeholt.
+  Future<void> aktualisieren() async {
+    if (istVerbunden) return aufgabenNeuLaden();
+    // Vor dem Laden von Cache und Queue nichts tun: Der Startbildschirm
+    // meldet danach selbst an.
+    if (_cacheGeladen) await automatischAnmelden();
+  }
+
+  /// Die laufende automatische Anmeldung – null, wenn keine läuft.
+  Future<bool>? _laufendeAnmeldung;
+
+  /// Während der Anmeldung kam eine weitere Anforderung (z.B. Netz wieder da).
+  bool _anmeldungErneut = false;
+
+  /// Zählt Abmeldungen. Eine noch laufende Anmeldung merkt daran, dass sie
+  /// überholt ist, und stellt das Konto nicht wieder her.
+  int _sitzung = 0;
+
+  /// Mit gespeicherten Zugangsdaten anmelden – beim Start und immer, wenn
+  /// ohne Verbindung aktualisiert wird. Läuft nur einmal gleichzeitig.
   /// Nutzt die zuletzt funktionierende URL (spart die Discovery-Kette).
   /// Gibt true zurück, wenn die automatische Anmeldung geklappt hat.
-  Future<bool> automatischAnmelden() async {
-    final zugang = await _speicher.laden();
+  Future<bool> automatischAnmelden() {
+    final laufend = _laufendeAnmeldung;
+    if (laufend != null) {
+      _anmeldungErneut = true;
+      return laufend;
+    }
+    return _laufendeAnmeldung = _automatischAnmelden();
+  }
+
+  Future<bool> _automatischAnmelden() async {
+    try {
+      bool erfolg;
+      do {
+        _anmeldungErneut = false;
+        erfolg = await _anmeldeversuch();
+        // Kam das Netz erst während des Versuchs zurück: gleich noch einmal.
+      } while (!erfolg && offline && _anmeldungErneut);
+      return erfolg;
+    } finally {
+      _laufendeAnmeldung = null;
+    }
+  }
+
+  Future<bool> _anmeldeversuch() async {
+    final sitzung = _sitzung;
+    final Zugang? zugang;
+    try {
+      zugang = await _speicher.laden();
+    } catch (_) {
+      return false; // Kein sicherer Speicher verfügbar.
+    }
+    if (sitzung != _sitzung) return false;
     gespeicherterZugang = zugang;
     if (zugang == null) return false;
-    return anmelden(
-      serverUrl: zugang.aufloesung ?? zugang.server,
-      benutzer: zugang.benutzer,
-      passwort: zugang.passwort,
-      // Beim Auto-Login den ursprünglich eingegebenen Server als Anzeige
-      // behalten (nicht die aufgelöste URL).
-      anzeigeServer: zugang.server,
-    );
+    aufgabenLaden = true; // Fortschritt in der Aufgabenansicht zeigen
+    try {
+      return await anmelden(
+        serverUrl: zugang.aufloesung ?? zugang.server,
+        benutzer: zugang.benutzer,
+        passwort: zugang.passwort,
+        // Beim Auto-Login den ursprünglich eingegebenen Server als Anzeige
+        // behalten (nicht die aufgelöste URL).
+        anzeigeServer: zugang.server,
+        imHintergrund: true,
+      );
+    } finally {
+      aufgabenLaden = false;
+      notifyListeners();
+    }
   }
 
   /// Anmelden und direkt die Aufgabenlisten laden.
   /// Gibt true zurück, wenn beides geklappt hat. Bei Erfolg werden die
-  /// Zugangsdaten sicher gespeichert.
+  /// Zugangsdaten sicher gespeichert. Eine bereits offene Ansicht (aus dem
+  /// Cache) bleibt offen.
+  ///
+  /// [imHintergrund]: Ein Verbindungsproblem ist dann kein Fehler, sondern
+  /// wird nur als "Offline" angezeigt.
   Future<bool> anmelden({
     required String serverUrl,
     required String benutzer,
     required String passwort,
     String? anzeigeServer,
+    bool imHintergrund = false,
   }) async {
+    final sitzung = _sitzung;
     laedt = true;
     fehlermeldung = null;
     notifyListeners();
@@ -265,7 +391,10 @@ class AppState extends ChangeNotifier {
         benutzer: benutzer,
         passwort: passwort,
       );
-      aufgabenlisten = await _caldav.ladeAufgabenlisten();
+      final listen = await _caldav.ladeAufgabenlisten();
+      if (sitzung != _sitzung) return false;
+      aufgabenlisten = listen;
+      offline = false;
       // Zugangsdaten + funktionierende URL sicher speichern.
       await _speicher.speichern(
         server: anzeigeServer ?? serverUrl,
@@ -273,15 +402,33 @@ class AppState extends ChangeNotifier {
         passwort: passwort,
         aufloesung: _caldav.verbundeneUrl,
       );
-      // Standardliste direkt öffnen, Detailbereich bleibt zu.
-      if (aufgabenlisten.isNotEmpty) {
+      if (sitzung != _sitzung) {
+        // Abgemeldet, während gespeichert wurde: nichts zurücklassen.
+        await _speicher.loeschen();
+        return false;
+      }
+      final offene = listeMitUid(aktiveListe?.uid);
+      if (aktiveSmartliste != null) {
+        await aufgabenNeuLaden();
+      } else if (offene != null) {
+        aktiveListe = offene;
+        await aufgabenNeuLaden();
+      } else if (aufgabenlisten.isNotEmpty) {
+        // Standardliste direkt öffnen, Detailbereich bleibt zu.
         await oeffneListe(aufgabenlisten.first);
       }
       // Offene-Zähler für die Sidebar im Hintergrund nachladen.
       unawaited(aktualisiereOffeneAnzahlen());
       return true;
     } catch (fehler) {
-      fehlermeldung = _lesbareMeldung(fehler);
+      if (sitzung != _sitzung) return false;
+      if (imHintergrund && _istNetzwerkfehler(fehler)) {
+        offline = true;
+      } else {
+        fehlermeldung = _lesbareMeldung(fehler);
+        // Im Hintergrund ist die Aufgabenansicht offen, nicht der Login.
+        if (imHintergrund) aufgabenFehler = fehlermeldung;
+      }
       return false;
     } finally {
       laedt = false;
@@ -299,7 +446,11 @@ class AppState extends ChangeNotifier {
       aufgabenlisten = await _caldav.ladeAufgabenlisten();
       unawaited(aktualisiereOffeneAnzahlen());
     } catch (fehler) {
-      fehlermeldung = _lesbareMeldung(fehler);
+      if (_istNetzwerkfehler(fehler)) {
+        offline = true; // Gespeicherte Listen bleiben stehen.
+      } else {
+        fehlermeldung = _lesbareMeldung(fehler);
+      }
     } finally {
       laedt = false;
       notifyListeners();
@@ -366,16 +517,26 @@ class AppState extends ChangeNotifier {
   Future<void> aktualisiereOffeneAnzahlen() async {
     if (!istVerbunden) return;
     final listen = List<Calendar>.from(aufgabenlisten);
+    var erreicht = false;
+    var netzFehlt = false;
     await Future.wait(listen.map((liste) async {
       try {
-        final aufg = await _caldav.ladeAufgaben(liste);
+        final aufg =
+            _mitAusstehenden(liste, await _caldav.ladeAufgaben(liste));
         _cacheProListe[liste.uid] = aufg;
         _offeneAnzahl[liste.uid] =
             aufg.where((a) => !a.istSchritt && !a.erledigt).length;
-      } catch (_) {
+        erreicht = true;
+      } catch (fehler) {
         // Zähler dieser Liste bleibt einfach unbekannt.
+        if (_istNetzwerkfehler(fehler)) netzFehlt = true;
       }
     }));
+    if (erreicht) {
+      offline = false;
+    } else if (netzFehlt) {
+      offline = true;
+    }
     if (aktiveSmartliste != null) {
       aufgaben = List<Aufgabe>.from(_alleAufgaben);
     }
@@ -384,6 +545,8 @@ class AppState extends ChangeNotifier {
     unawaited(_speichereSnapshot());
   }
 
+  bool _cacheGeladen = false;
+
   /// Zuletzt gespeicherten Cache laden und SOFORT anzeigen – noch vor der
   /// Server-Verbindung. Öffnet die erste Liste, damit direkt Aufgaben
   /// erscheinen. Ohne Cache (oder wenn schon Serverdaten da sind) passiert
@@ -391,6 +554,7 @@ class AppState extends ChangeNotifier {
   Future<void> ladeCache() async {
     // Ausstehende Offline-Änderungen wiederherstellen (auch ohne Cache).
     _queue = await _cache.ladeQueue();
+    _cacheGeladen = true;
     if (aufgabenlisten.isNotEmpty) return;
     final schnappschuss = await _cache.laden();
     if (schnappschuss == null || schnappschuss.listen.isEmpty) return;
@@ -399,6 +563,12 @@ class AppState extends ChangeNotifier {
     _cacheProListe
       ..clear()
       ..addAll(schnappschuss.aufgabenProListe);
+    // Offline-Änderungen stecken nur in der Queue – wieder darüberlegen.
+    for (final liste in aufgabenlisten) {
+      final bisher = _cacheProListe[liste.uid];
+      final stand = _mitAusstehenden(liste, bisher ?? const []);
+      if (bisher != null || stand.isNotEmpty) _cacheProListe[liste.uid] = stand;
+    }
     for (final eintrag in _cacheProListe.entries) {
       _offeneAnzahl[eintrag.key] =
           eintrag.value.where((a) => !a.istSchritt && !a.erledigt).length;
@@ -412,13 +582,31 @@ class AppState extends ChangeNotifier {
   }
 
   /// Aktuellen Gesamtstand (Listen + Aufgaben je Liste) lokal sichern.
-  Future<void> _speichereSnapshot() => _cache.speichern(Schnappschuss(
-        listen: List<Calendar>.from(aufgabenlisten),
-        aufgabenProListe: {
-          for (final eintrag in _cacheProListe.entries)
-            eintrag.key: List<Aufgabe>.from(eintrag.value),
-        },
-      ));
+  /// Läuft bereits ein Sichern, wird danach EINMAL der neueste Stand
+  /// geschrieben (statt z.B. beim Umsortieren einmal je Aufgabe).
+  Future<void> _speichereSnapshot() async {
+    _snapshotOffen = true;
+    if (_snapshotLaeuft) return;
+    _snapshotLaeuft = true;
+    try {
+      while (_snapshotOffen) {
+        _snapshotOffen = false;
+        if (aufgabenlisten.isEmpty) continue; // nichts geladen/abgemeldet
+        await _cache.speichern(Schnappschuss(
+          listen: List<Calendar>.from(aufgabenlisten),
+          aufgabenProListe: {
+            for (final eintrag in _cacheProListe.entries)
+              eintrag.key: List<Aufgabe>.from(eintrag.value),
+          },
+        ));
+      }
+    } finally {
+      _snapshotLaeuft = false;
+    }
+  }
+
+  bool _snapshotLaeuft = false;
+  bool _snapshotOffen = false;
 
   /// Gibt es gespeicherte Zugangsdaten? Für die Start-Navigation: liegt ein
   /// Konto vor, zeigen wir direkt den Hauptscreen (mit Cache) und melden uns
@@ -447,6 +635,8 @@ class AppState extends ChangeNotifier {
   Future<bool> loescheListe(Calendar liste) async {
     try {
       await _caldav.loescheListe(liste);
+      // Ausstehende Änderungen dieser Liste haben kein Ziel mehr.
+      await _merkeVor(() => _queue.entferneWo((a) => _liegtIn(a.href, liste)));
       if (aktiveListe?.uid == liste.uid) {
         aktiveListe = null;
         aufgaben = [];
@@ -789,7 +979,8 @@ class AppState extends ChangeNotifier {
     aufgabenLaden = true;
     notifyListeners();
     try {
-      final geladen = await _caldav.ladeAufgaben(liste);
+      final geladen =
+          _mitAusstehenden(liste, await _caldav.ladeAufgaben(liste));
       _cacheProListe[liste.uid] = geladen;
       // Nur übernehmen, wenn diese Liste noch offen ist (Race bei schnellem
       // Listenwechsel – sonst überschreibt ein später Load die falsche Liste).
@@ -966,30 +1157,33 @@ class AppState extends ChangeNotifier {
     final lokal = Aufgabe.ausICalendar(ical, href: href);
     if (lokal == null) return false;
 
-    aufgaben.add(lokal);
+    _fuegeHinzu(liste, lokal);
     _speichernBegonnen();
-    try {
-      final etag = await _caldav.legeAnMitIcal(href: href, ical: ical);
-      final index = aufgaben.indexWhere((a) => a.uid == uid);
-      if (index >= 0) aufgaben[index] = aufgaben[index].kopieMit(etag: etag);
-      return true;
-    } catch (fehler) {
-      // Aufgabe NIE wegen eines Fehlers löschen – lokal behalten und die
-      // Neuanlage vormerken (offline ODER sonstiger Fehler). So geht eine
-      // gerade erstellte Aufgabe niemals verloren.
-      await _merkeVor(() => _queue.merkePut(
-            uid: uid,
-            href: href.toString(),
-            ical: ical,
-            neu: true,
-          ));
-      if (!_istNetzwerkfehler(fehler)) {
-        aufgabenFehler = 'Anlegen wird nachgeholt: ${_lesbareMeldung(fehler)}';
+    // In der Kette der UID: Eine schnelle Folge-Änderung wartet so, bis die
+    // Neuanlage gespeichert oder vorgemerkt ist.
+    return _inKette(uid, () async {
+      try {
+        final etag = await _caldav.legeAnMitIcal(href: href, ical: ical);
+        final aktuelle = _findeAufgabe(uid);
+        if (aktuelle != null) _ersetzeAufgabe(aktuelle.kopieMit(etag: etag));
+        unawaited(_speichereSnapshot());
+      } catch (fehler) {
+        // Aufgabe NIE wegen eines Fehlers löschen – lokal behalten und die
+        // Neuanlage vormerken (offline ODER sonstiger Fehler). So geht eine
+        // gerade erstellte Aufgabe niemals verloren.
+        await _merkeVor(() => _queue.merkePut(
+              uid: uid,
+              href: href.toString(),
+              ical: ical,
+              neu: true,
+            ));
+        if (!_istNetzwerkfehler(fehler)) {
+          aufgabenFehler =
+              'Anlegen wird nachgeholt: ${_lesbareMeldung(fehler)}';
+        }
       }
       return true;
-    } finally {
-      _speichernBeendet();
-    }
+    }).whenComplete(_speichernBeendet);
   }
 
   /// Sortierwert, der eine neue Hauptaufgabe an den Anfang stellt:
@@ -1052,20 +1246,38 @@ class AppState extends ChangeNotifier {
       aufgabe,
       ...aufgaben.where((a) => a.parentUid == uid),
     ];
-    aufgaben.removeWhere((a) => a.uid == uid || a.parentUid == uid);
+    // Nur aus der Ansicht nehmen (neue Liste!); im Cache bleibt die Aufgabe,
+    // bis sie wirklich verschoben ist.
+    aufgaben = aufgaben
+        .where((a) => a.uid != uid && a.parentUid != uid)
+        .toList();
     notifyListeners();
     try {
       for (final einzelne in zuVerschieben) {
-        await _caldav.verschiebeAufgabe(einzelne, ziel);
+        await _inKette(einzelne.uid, () async {
+          // Frischen Stand nehmen – samt noch nicht gesendeter Änderung, die
+          // damit am Ziel landet und in der Queue erledigt ist.
+          final aktuelle = _findeAufgabe(einzelne.uid) ?? einzelne;
+          final ausstehend = _queue.eintragFuer(einzelne.uid);
+          await _caldav.verschiebeAufgabe(
+              aktuelle.kopieMit(rohIcal: ausstehend?.ical), ziel);
+          _entferneLokal(einzelne.uid);
+          if (ausstehend != null) {
+            await _merkeVor(() => _queue.bestaetige(ausstehend));
+          }
+        });
       }
       await aufgabenNeuLaden();
       // Ziel-Liste hat jetzt mehr, Quell-Liste weniger – Zähler auffrischen.
       unawaited(aktualisiereOffeneAnzahlen());
       return true;
     } catch (fehler) {
+      // Nicht Verschobenes wieder zeigen – auch ohne Verbindung.
+      _zeigeCache();
+      await aufgabenNeuLaden();
       aufgabenFehler =
           'Verschieben fehlgeschlagen: ${_lesbareMeldung(fehler)}';
-      await aufgabenNeuLaden();
+      notifyListeners();
       return false;
     }
   }
@@ -1081,32 +1293,48 @@ class AppState extends ChangeNotifier {
       ...aufgaben.where((a) => a.parentUid == uid),
       aufgabe,
     ];
-    aufgaben.removeWhere((a) => a.uid == uid || a.parentUid == uid);
+    for (final einzelne in zuLoeschen) {
+      _entferneLokal(einzelne.uid);
+    }
     notifyListeners();
-    try {
-      for (final einzelne in zuLoeschen) {
-        await _caldav.loescheAufgabe(einzelne);
-      }
-      await aufgabenNeuLaden();
-      return true;
-    } catch (fehler) {
-      // Löschung NIE verwerfen – lokal entfernt lassen und vormerken (offline
-      // ODER sonstiger Fehler). Ein Zurückladen würde die Aufgabe fälschlich
-      // wieder einblenden, obwohl der Nutzer sie löschen wollte.
-      await _merkeVor(() {
-        for (final einzelne in zuLoeschen) {
-          _queue.merkeLoeschen(
-            uid: einzelne.uid,
-            href: einzelne.href?.toString() ?? '',
-            ifMatch: einzelne.etag,
-          );
+
+    Object? fehlschlag;
+    var netzWeg = false;
+    for (final einzelne in zuLoeschen) {
+      final href = einzelne.href;
+      if (href == null) continue; // nie gespeichert
+      await _inKette(einzelne.uid, () async {
+        try {
+          // Ohne Netz nicht für jeden Schritt erneut in den Timeout laufen.
+          if (netzWeg) throw StateError('Nicht verbunden');
+          await _caldav.loescheHref(href, einzelne.etag);
+          // Am Server weg: Eine noch ausstehende Änderung oder Neuanlage darf
+          // die Aufgabe nicht wieder auferstehen lassen.
+          if (_queue.eintragFuer(einzelne.uid) != null) {
+            await _merkeVor(() => _queue.entferne(einzelne.uid));
+          }
+        } catch (fehler) {
+          // Löschung NIE verwerfen – lokal entfernt lassen und vormerken
+          // (offline ODER sonstiger Fehler). Ein Zurückladen würde die Aufgabe
+          // fälschlich wieder einblenden.
+          netzWeg = netzWeg || _istNetzwerkfehler(fehler);
+          fehlschlag ??= fehler;
+          await _merkeVor(() => _queue.merkeLoeschen(
+                uid: einzelne.uid,
+                href: href.toString(),
+                ifMatch: einzelne.etag,
+              ));
         }
       });
-      if (!_istNetzwerkfehler(fehler)) {
-        aufgabenFehler = 'Löschen wird nachgeholt: ${_lesbareMeldung(fehler)}';
-      }
-      return true;
     }
+    final fehler = fehlschlag;
+    if (fehler == null) {
+      await aufgabenNeuLaden();
+    } else if (!_istNetzwerkfehler(fehler)) {
+      aufgabenFehler = 'Löschen wird nachgeholt: ${_lesbareMeldung(fehler)}';
+      notifyListeners();
+    }
+    return true;
   }
 
   /// Kern der optimistischen Updates: lokal sofort ändern und anzeigen,
@@ -1132,20 +1360,36 @@ class AppState extends ChangeNotifier {
   /// lokal geändert und nur einmal gezeichnet werden).
   Future<void> _speichereNur(String uid, IcalPatch patch) {
     _speichernBegonnen();
-    final vorgaenger = _speicherKette[uid] ?? Future.value();
-    final eigener = vorgaenger.then((_) async {
+    return _inKette(uid, () async {
       // Frischen Stand nehmen: Ein vorheriges Update in der Kette kann
       // ETag und Roh-iCalendar bereits geändert haben.
-      final aktuelle = aufgabeMitUid(uid);
+      final aktuelle = _findeAufgabe(uid);
       if (aktuelle == null) return;
-      // Neues iCal aus dem aktuellen lokalen Stand berechnen und lokal
-      // übernehmen – so stimmen Cache/Queue und Folgeänderungen bauen darauf
-      // auf (SEQUENCE zählt dabei monoton hoch).
-      final neuesIcal = patch(aktuelle.rohIcal);
+      final ausstehend = _queue.eintragFuer(uid);
+      if (ausstehend?.art == AenderungsArt.loeschen) return;
+      // Neues iCal berechnen und lokal übernehmen – so stimmen Cache/Queue und
+      // Folgeänderungen bauen darauf auf (SEQUENCE zählt dabei monoton hoch).
+      // Steht schon eine Änderung aus, ist SIE die Grundlage.
+      final neuesIcal = patch(ausstehend?.ical ?? aktuelle.rohIcal);
       _ersetzeAufgabe(aktuelle.kopieMit(rohIcal: neuesIcal));
+
+      if (ausstehend != null) {
+        // Nicht am Queue-Eintrag vorbei speichern: Der würde den neueren
+        // Stand sonst später überschreiben. Stattdessen zusammenfassen.
+        await _merkeVor(() => _queue.merkePut(
+              uid: uid,
+              href: ausstehend.href,
+              ical: neuesIcal,
+              ifMatch: ausstehend.ifMatch,
+            ));
+        _zeigeStand(neuesIcal, aktuelle);
+        unawaited(_synchronisiere());
+        return;
+      }
       try {
         final gespeichert = await _caldav.speichereAenderung(aktuelle, patch);
         _ersetzeAufgabe(gespeichert);
+        unawaited(_speichereSnapshot());
         // Erfolgreich = online: evtl. aufgestaute Änderungen nachziehen.
         unawaited(_synchronisiere());
       } catch (fehler) {
@@ -1158,14 +1402,81 @@ class AppState extends ChangeNotifier {
               ical: neuesIcal,
               ifMatch: aktuelle.etag,
             ));
+        _zeigeStand(neuesIcal, aktuelle);
         if (!_istNetzwerkfehler(fehler)) {
           aufgabenFehler =
               'Speichern wird nachgeholt: ${_lesbareMeldung(fehler)}';
         }
       }
     }).whenComplete(_speichernBeendet);
-    _speicherKette[uid] = eigener;
+  }
+
+  /// Reiht [arbeit] hinter alle laufenden Schreibvorgänge derselben Aufgabe
+  /// ein – direktes Speichern, Anlegen, Löschen, Verschieben und Queue-Sync
+  /// kommen sich so nie in die Quere. Ein Fehler blockiert Nachfolger nicht.
+  ///
+  /// Achtung: Innerhalb von [arbeit] nie auf dieselbe Kette warten.
+  Future<T> _inKette<T>(String uid, Future<T> Function() arbeit) {
+    final vorgaenger = _speicherKette[uid] ?? Future<void>.value();
+    final eigener = vorgaenger.then((_) => arbeit());
+    late final Future<void> ende;
+    ende = eigener.then<void>((_) {}, onError: (_) {}).whenComplete(() {
+      if (identical(_speicherKette[uid], ende)) _speicherKette.remove(uid);
+    });
+    _speicherKette[uid] = ende;
     return eigener;
+  }
+
+  /// Aufgabe in der Ansicht oder – falls inzwischen eine andere Liste offen
+  /// ist – im Cache suchen. Sonst ginge eine wartende Änderung verloren.
+  Aufgabe? _findeAufgabe(String uid) =>
+      aufgabeMitUid(uid) ??
+      _alleAufgaben.where((a) => a.uid == uid).firstOrNull;
+
+  /// Zeigt genau den vorgemerkten Stand an. Nötig, weil ein vorheriges
+  /// Speichern in der Kette die optimistische Anzeige ersetzt haben kann.
+  void _zeigeStand(String ical, Aufgabe bisher) {
+    final neu =
+        Aufgabe.ausICalendar(ical, etag: bisher.etag, href: bisher.href);
+    if (neu == null) return;
+    _ersetzeAufgabe(neu);
+    notifyListeners();
+  }
+
+  /// Aktuelle Ansicht aus dem Cache neu aufbauen.
+  void _zeigeCache() {
+    final liste = aktiveListe;
+    if (aktiveSmartliste != null) {
+      aufgaben = List<Aufgabe>.from(_alleAufgaben);
+    } else if (liste != null) {
+      aufgaben = List<Aufgabe>.from(_cacheProListe[liste.uid] ?? const []);
+    }
+    notifyListeners();
+  }
+
+  void _zaehleOffene(String listenUid) {
+    _offeneAnzahl[listenUid] = _cacheProListe[listenUid]!
+        .where((a) => !a.istSchritt && !a.erledigt)
+        .length;
+  }
+
+  /// Neue Aufgabe in Ansicht UND Cache aufnehmen (der Cache kann dieselbe
+  /// Liste sein wie die Ansicht, darum die Prüfung).
+  void _fuegeHinzu(Calendar liste, Aufgabe neue) {
+    aufgaben.add(neue);
+    final cache = _cacheProListe.putIfAbsent(liste.uid, () => []);
+    if (!cache.any((a) => a.uid == neue.uid)) cache.add(neue);
+    _zaehleOffene(liste.uid);
+  }
+
+  /// Aufgabe aus Ansicht und Cache entfernen.
+  void _entferneLokal(String uid) {
+    aufgaben.removeWhere((a) => a.uid == uid);
+    for (final eintrag in _cacheProListe.entries) {
+      final vorher = eintrag.value.length;
+      eintrag.value.removeWhere((a) => a.uid == uid);
+      if (eintrag.value.length != vorher) _zaehleOffene(eintrag.key);
+    }
   }
 
   void _ersetzeAufgabe(Aufgabe neue) {
@@ -1189,6 +1500,8 @@ class AppState extends ChangeNotifier {
 
   /// Verbindung trennen, gespeicherte Zugangsdaten löschen, Zustand leeren.
   Future<void> abmelden() async {
+    _sitzung++;
+    offline = false;
     _caldav.trennen();
     await _speicher.loeschen();
     gespeicherterZugang = null;
