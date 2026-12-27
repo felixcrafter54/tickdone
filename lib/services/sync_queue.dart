@@ -129,7 +129,7 @@ class SyncQueue {
       } else if (alt.felder == null || felder == null) {
         alleFelder = null;
       } else {
-        alleFelder = {...alt.felder!, ...felder};
+        alleFelder = Feld.zusammen(alt.felder!, felder);
       }
       final bleibtNeu = (alt.art == AenderungsArt.put && alt.neu) || neu;
       _liste[index] = AusstehendeAenderung(

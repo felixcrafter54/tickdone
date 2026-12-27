@@ -11,6 +11,8 @@ import 'dart:typed_data';
 import 'package:caldav/caldav.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:tickdone/models/aufgabe.dart';
@@ -19,6 +21,7 @@ import 'package:tickdone/services/lokaler_speicher.dart';
 import 'package:tickdone/services/sync_queue.dart';
 import 'package:tickdone/services/vtodo_patch.dart';
 import 'package:tickdone/state/app_state.dart';
+import 'package:tickdone/ui/aufgabe_detail_screen.dart';
 
 class TestServer implements HttpClientAdapter {
   final Map<String, ({String ical, String etag})> dateien = {};
@@ -440,11 +443,102 @@ void main() {
     test('offline: beim selben Feld gewinnt die eigene Änderung', () async {
       final state = await geladenerState();
       server.erreichbar = false;
-      await state.setzeNotiz('u1', 'eigen');
+      await state.setzeTitel('u1', 'Eigen');
+      server.erreichbar = true;
+      server.lege(
+          '/a/u1.ics', neuesVTodoIcal(uid: 'u1', titel: 'Fremder Titel'));
+      await state.synchronisiereJetzt();
+      expect(amServer('/a/u1.ics').titel, 'Eigen');
+    });
+
+    final beideFassungen = matches(RegExp(
+        r'^eigen\n\n--- Andere Version \(\d\d\.\d\d\.\d{4}, \d\d:\d\d\) ---'
+        r'\nfremd & <neu>$'));
+
+    test('Notiz offline auf beiden Seiten geändert: beide Fassungen bleiben',
+        () async {
+      final state = await geladenerState();
+      server.erreichbar = false;
+      await state.setzeNotiz('u1', 'Zwischenstand');
+      final neu = await neuerState();
+      await neu.setzeNotiz('u1', 'eigen');
       server.erreichbar = true;
       fremdGeaendert();
+      await neu.synchronisiereJetzt();
+
+      expect(amServer('/a/u1.ics').notiz, beideFassungen);
+      expect(neu.aufgabeMitUid('u1')!.notiz, beideFassungen);
+      expect(neu.ausstehendeAnzahl, 0);
+    });
+
+    test('Notiz online auf beiden Seiten geändert: beide Fassungen bleiben',
+        () async {
+      final state = await geladenerState();
+      fremdGeaendert();
+      await state.setzeNotiz('u1', 'eigen');
+      expect(amServer('/a/u1.ics').notiz, beideFassungen);
+      expect(state.aufgabeMitUid('u1')!.notiz, beideFassungen);
+    });
+
+    test('Notiz mehrfach offline geändert, Server unverändert: ohne Zusatz',
+        () async {
+      final state = await geladenerState();
+      server.erreichbar = false;
+      await state.setzeNotiz('u1', 'eins');
+      await state.setzeNotiz('u1', 'zwei');
+      server.erreichbar = true;
       await state.synchronisiereJetzt();
-      expect(amServer('/a/u1.ics').notiz, 'eigen');
+      expect(amServer('/a/u1.ics').notiz, 'zwei');
+    });
+
+    group('bei offener Detailansicht', () {
+      final notizFeld = find.byWidgetPredicate((w) =>
+          w is TextField && w.decoration?.hintText == 'Notiz hinzufügen …');
+      String text(WidgetTester t) =>
+          t.widget<TextField>(notizFeld).controller!.text;
+
+      Future<AppState> oeffne(WidgetTester t) async {
+        final state = (await t.runAsync(geladenerState))!;
+        await t.pumpWidget(ChangeNotifierProvider.value(
+          value: state,
+          child: const MaterialApp(home: AufgabeDetailScreen(uid: 'u1')),
+        ));
+        return state;
+      }
+
+      Future<void> fremdLaden(WidgetTester t, AppState state) async {
+        fremdGeaendert();
+        await t.runAsync(() async {
+          await state.oeffneListe(liste('a'));
+          await ruhe();
+        });
+        await t.pump();
+      }
+
+      Future<void> schliesse(WidgetTester t) async {
+        await t.runAsync(() async {
+          await t.pumpWidget(const SizedBox());
+          await ruhe();
+        });
+      }
+
+      testWidgets('unbearbeitet: Feld folgt, Schließen überschreibt nichts',
+          (t) async {
+        final state = await oeffne(t);
+        await fremdLaden(t, state);
+        expect(text(t), 'fremd & <neu>');
+        await schliesse(t);
+        expect(amServer('/a/u1.ics').notiz, 'fremd & <neu>');
+      });
+
+      testWidgets('gerade in Bearbeitung: beide Fassungen bleiben', (t) async {
+        final state = await oeffne(t);
+        await t.enterText(notizFeld, 'eigen');
+        await fremdLaden(t, state);
+        expect(text(t), 'eigen'); // Eingabe wird nicht gestört.
+        await schliesse(t);
+        expect(amServer('/a/u1.ics').notiz, beideFassungen);
+      });
     });
 
     test('Neuanlage, deren Antwort verloren ging, überschreibt nichts',

@@ -40,22 +40,32 @@ class _AufgabeDetailScreenState extends State<AufgabeDetailScreen> {
   final FocusNode _titelFokus = FocusNode();
   final FocusNode _notizFokus = FocusNode();
 
+  /// Zuletzt geladener bzw. gespeicherter Text der Felder. Nur wenn das Feld
+  /// davon abweicht, hat der Nutzer etwas geändert – sonst würde ein
+  /// veralteter Feldinhalt einen neueren Stand vom Server überschreiben.
+  String _titelStand = '';
+  String _notizStand = '';
+
   @override
   void initState() {
     super.initState();
     _app = context.read<AppState>();
     final aufgabe = _app.aufgabeMitUid(widget.uid);
-    _titelController = TextEditingController(text: aufgabe?.titel ?? '');
-    _notizController = TextEditingController(text: aufgabe?.notiz ?? '');
+    _titelStand = aufgabe?.titel ?? '';
+    _notizStand = aufgabe?.notiz ?? '';
+    _titelController = TextEditingController(text: _titelStand);
+    _notizController = TextEditingController(text: _notizStand);
     // Auto-Save beim Verlassen des Feldes (Spec, Abschnitt 3).
     _titelFokus.addListener(() {
       if (!_titelFokus.hasFocus) {
-        _app.setzeTitel(widget.uid, _titelController.text);
+        _speichereTitel(widget.uid);
+        _uebernehmeStand();
       }
     });
     _notizFokus.addListener(() {
       if (!_notizFokus.hasFocus) {
-        _app.setzeNotiz(widget.uid, _notizController.text);
+        _speichereNotiz(widget.uid);
+        _uebernehmeStand();
       }
     });
   }
@@ -64,8 +74,40 @@ class _AufgabeDetailScreenState extends State<AufgabeDetailScreen> {
   /// beim Schließen/Wechseln/Verwerfen aufgerufen, damit auf Touch-Geräten
   /// nichts verloren geht, wo "Feld verlassen" nicht immer auslöst.
   void _speichereFelder(String uid) {
-    _app.setzeTitel(uid, _titelController.text);
-    _app.setzeNotiz(uid, _notizController.text);
+    _speichereTitel(uid);
+    _speichereNotiz(uid);
+  }
+
+  void _speichereTitel(String uid) {
+    final text = _titelController.text;
+    if (text == _titelStand) return;
+    _titelStand = text;
+    _app.setzeTitel(uid, text);
+  }
+
+  void _speichereNotiz(String uid) {
+    final text = _notizController.text;
+    if (text == _notizStand) return;
+    final basis = _notizStand;
+    _notizStand = text;
+    _app.setzeNotiz(uid, text, basis: basis);
+  }
+
+  /// Vom Sync geänderte Texte in die Felder übernehmen – aber nie in ein
+  /// Feld, das gerade bearbeitet wird oder Ungespeichertes enthält.
+  void _uebernehmeStand() {
+    final aufgabe = _app.aufgabeMitUid(widget.uid);
+    if (aufgabe == null) return;
+    if (!_titelFokus.hasFocus &&
+        _titelController.text == _titelStand &&
+        aufgabe.titel != _titelStand) {
+      _titelController.text = _titelStand = aufgabe.titel;
+    }
+    if (!_notizFokus.hasFocus &&
+        _notizController.text == _notizStand &&
+        aufgabe.notiz != _notizStand) {
+      _notizController.text = _notizStand = aufgabe.notiz;
+    }
   }
 
   @override
@@ -77,8 +119,8 @@ class _AufgabeDetailScreenState extends State<AufgabeDetailScreen> {
     if (alt.uid != widget.uid) {
       _speichereFelder(alt.uid);
       final aufgabe = _app.aufgabeMitUid(widget.uid);
-      _titelController.text = aufgabe?.titel ?? '';
-      _notizController.text = aufgabe?.notiz ?? '';
+      _titelController.text = _titelStand = aufgabe?.titel ?? '';
+      _notizController.text = _notizStand = aufgabe?.notiz ?? '';
     }
   }
 
@@ -143,6 +185,7 @@ class _AufgabeDetailScreenState extends State<AufgabeDetailScreen> {
       );
     }
 
+    _uebernehmeStand();
     final schritte = appState.schritteVon(widget.uid);
 
     return Scaffold(
@@ -252,8 +295,7 @@ class _AufgabeDetailScreenState extends State<AufgabeDetailScreen> {
                   : context.farben.text,
             ),
             decoration: randloseDeko('Titel'),
-            onSubmitted: (wert) =>
-                context.read<AppState>().setzeTitel(widget.uid, wert),
+            onSubmitted: (_) => _speichereTitel(widget.uid),
           ),
         ),
         IconButton(

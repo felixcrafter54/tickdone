@@ -76,6 +76,15 @@ void main() {
           {...Feld.titel('B'), ...Feld.wichtig(true)});
     });
 
+    test('Notiz behält die erste Basis', () {
+      final q = SyncQueue();
+      merke(q, Feld.notiz('B', basis: 'A'));
+      merke(q, Feld.titel('T'));
+      merke(q, Feld.notiz('C', basis: 'B'));
+      expect(q.ausstehend.single.felder,
+          {...Feld.titel('T'), ...Feld.notiz('C', basis: 'A')});
+    });
+
     test('Eintrag ohne Felder (alte Version) bleibt unbekannt', () {
       final q = SyncQueue();
       merke(q, null);

@@ -173,6 +173,41 @@ void main() {
     });
   });
 
+  group('fuehreNotizenZusammen', () {
+    String f(String basis, String eigene, String fremde) =>
+        fuehreNotizenZusammen(
+            basis: basis,
+            eigene: eigene,
+            fremde: fremde,
+            jetzt: DateTime(2026, 12, 27, 14, 5));
+
+    test('beide geändert: eigene oben, fremde darunter', () {
+      expect(
+          f('Milch\nBrot', 'Milch\nBrot\nEier', 'Milch\nBrot\nButter'),
+          'Milch\nBrot\nEier\n\n'
+          '--- Andere Version (27.12.2026, 14:05) ---\n'
+          'Milch\nBrot\nButter');
+    });
+
+    test('nur eine Seite geändert oder gleicher Text: ohne Zusatz', () {
+      expect(f('A', 'B', 'A'), 'B');
+      expect(f('A', 'A', 'B'), 'B');
+      expect(f('A', 'B', 'B'), 'B');
+      expect(f('A\nB', 'neu', 'A\r\nB\n'), 'neu');
+    });
+
+    test('geleert gegen geändert: der Text bleibt', () {
+      expect(f('A', '', 'B'), 'B');
+      expect(f('A', 'B', ''), 'B');
+      expect(f('A', '', 'A'), '');
+    });
+
+    test('erneutes Senden hängt keinen zweiten Block an', () {
+      final einmal = f('A', 'B', 'C');
+      expect(f('A', 'B', einmal), einmal);
+    });
+  });
+
   group('Marker-Patches (Favorit, Mein Tag)', () {
     test('wichtigPatch(true) setzt PRIORITY 1', () {
       final ergebnis = wichtigPatch(true)(beispielIcal);

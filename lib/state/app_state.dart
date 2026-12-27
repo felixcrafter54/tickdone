@@ -1059,12 +1059,18 @@ class AppState extends ChangeNotifier {
   }
 
   /// Notiz ändern (Auto-Save beim Verlassen des Feldes, Spec Abschnitt 3).
-  Future<void> setzeNotiz(String uid, String notiz) {
-    if (aufgabeMitUid(uid)?.notiz == notiz) return Future.value();
+  /// [basis]: Text, der beim Beginn der Bearbeitung im Feld stand. Hat der
+  /// Sync die Notiz seither geändert, bleiben beide Fassungen erhalten.
+  Future<void> setzeNotiz(String uid, String notiz, {String? basis}) {
+    final aktuell = aufgabeMitUid(uid)?.notiz ?? '';
+    final neu = basis == null
+        ? notiz
+        : fuehreNotizenZusammen(basis: basis, eigene: notiz, fremde: aktuell);
+    if (neu == aktuell) return Future.value();
     return _aendereUndSpeichere(
       uid,
-      lokal: (a) => a.kopieMit(notiz: notiz),
-      felder: Feld.notiz(notiz),
+      lokal: (a) => a.kopieMit(notiz: neu),
+      felder: Feld.notiz(neu, basis: aktuell),
     );
   }
 
