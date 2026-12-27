@@ -7,6 +7,43 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import '../models/aufgabe.dart';
 import 'vtodo_patch.dart';
 
+/// Der Server war auf keinem der versuchten Wege erreichbar (kein Netz,
+/// Server aus) – im Unterschied zu falschen Zugangsdaten oder Pfaden.
+class NichtErreichbarFehler implements Exception {
+  final String meldung;
+  const NichtErreichbarFehler(this.meldung);
+
+  @override
+  String toString() => meldung;
+}
+
+/// Ob ein Fehler ein Verbindungsproblem ist (offline) oder eine echte
+/// Antwort des Servers.
+///
+/// - Native App: DNS-/Verbindungsfehler ("Failed host lookup") → keine
+///   Antwort → kein Status.
+/// - Web hinter dem nginx-Reverse-Proxy: erreicht der Proxy den CalDAV-Server
+///   nicht, kommt 502/503/504 zurück; ein abgebrochener Browser-XHR gibt 0.
+///
+/// Beide Fehlertypen kommen vor: Direkte WebDAV-Aufrufe (PUT/DELETE) werfen
+/// [DioException], die Lade-Methoden des Pakets verpacken sie in
+/// [CalDavException].
+bool istVerbindungsfehler(Object fehler) {
+  bool ohneAntwort(int? status) =>
+      status == null || const {0, 502, 503, 504}.contains(status);
+  return switch (fehler) {
+    NichtErreichbarFehler() => true,
+    DioException() => ohneAntwort(fehler.response?.statusCode),
+    // Diese haben nie einen Status: Der Server hat geantwortet, aber
+    // unbrauchbar.
+    DiscoveryException() || ParseException() => false,
+    CalDavException() => ohneAntwort(fehler.statusCode) &&
+        !fehler.message.startsWith('Failed to parse'),
+    StateError() => true, // z.B. "Nicht verbunden"
+    _ => false,
+  };
+}
+
 /// Kapselt die CalDAV-Verbindung zum Server.
 ///
 /// Der Nutzer gibt meist nur die Domain ein. Das Paket `caldav` übernimmt die
@@ -16,6 +53,10 @@ import 'vtodo_patch.dart';
 class CalDavService {
   CalDavClient? _client;
   String? _verbundeneUrl;
+
+  /// Zählt Verbindungsversuche/Trennungen. So merkt ein noch laufender
+  /// [verbinden]-Aufruf, dass er überholt ist (z.B. Abmelden währenddessen).
+  int _versuch = 0;
 
   bool get istVerbunden => _client != null;
 
@@ -52,6 +93,8 @@ class CalDavService {
     required String passwort,
   }) async {
     trennen();
+    final versuch = _versuch;
+    var nurVerbindungsfehler = true;
 
     // Protokoll aller Versuche – landet bei Misserfolg in der Fehlermeldung,
     // damit man sieht, welcher Kandidat woran gescheitert ist.
@@ -86,8 +129,9 @@ class CalDavService {
     }
 
     for (final url in kandidaten) {
+      final CalDavClient neu;
       try {
-        _client = await CalDavClient.connect(
+        neu = await CalDavClient.connect(
           baseUrl: url,
           username: benutzer,
           password: passwort,
@@ -97,24 +141,37 @@ class CalDavService {
           // HTTP nur für lokale Test-Server zulassen (z.B. Radicale im LAN).
           allowInsecure: url.startsWith('http://'),
         );
-        _verbundeneUrl = url;
-        return;
       } on CalDavException catch (fehler) {
         if (fehler.statusCode == 401) {
           throw Exception('Anmeldung fehlgeschlagen: '
               'Benutzername oder Passwort ist falsch.');
         }
+        nurVerbindungsfehler &= istVerbindungsfehler(fehler);
         diagnose.add('$url → $fehler');
+        continue;
       } on DioException catch (fehler) {
         final status = fehler.response?.statusCode;
+        nurVerbindungsfehler &= istVerbindungsfehler(fehler);
         diagnose.add(
             '$url → ${status != null ? 'HTTP $status' : fehler.type.name}');
+        continue;
       } catch (fehler) {
+        nurVerbindungsfehler = false;
         diagnose.add('$url → $fehler');
+        continue;
       }
+      if (versuch != _versuch) {
+        neu.close();
+        throw Exception('Verbindungsaufbau abgebrochen.');
+      }
+      _client = neu;
+      _verbundeneUrl = url;
+      return;
     }
-    throw Exception('Keine CalDAV-Verbindung zu "$basis" möglich.\n'
-        'Versuchte Wege:\n${diagnose.map((z) => '  $z').join('\n')}');
+    final meldung = 'Keine CalDAV-Verbindung zu "$basis" möglich.\n'
+        'Versuchte Wege:\n${diagnose.map((z) => '  $z').join('\n')}';
+    if (nurVerbindungsfehler) throw NichtErreichbarFehler(meldung);
+    throw Exception(meldung);
   }
 
   /// Lädt alle Collections des Nutzers und filtert auf solche,
@@ -358,6 +415,7 @@ class CalDavService {
 
   /// Verbindung schließen und Zustand zurücksetzen.
   void trennen() {
+    _versuch++;
     _client?.close();
     _client = null;
     _verbundeneUrl = null;

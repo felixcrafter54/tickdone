@@ -32,10 +32,10 @@ class _VerbindungsUeberwachungState extends State<VerbindungsUeberwachung> {
 
   void _beiVerbindungswechsel(bool online) {
     // Beim Übergang offline -> online: Rückstand hochschreiben UND die aktuelle
-    // Ansicht neu laden (aufgabenNeuLaden synct zuerst, lädt dann frisch und
-    // löscht das Offline-Flag).
+    // Ansicht neu laden (aktualisieren meldet bei Bedarf erst an, synct, lädt
+    // dann frisch und löscht das Offline-Flag).
     if (online && _warOnline != true && mounted) {
-      context.read<AppState>().aufgabenNeuLaden();
+      context.read<AppState>().aktualisieren();
     }
     _warOnline = online;
   }

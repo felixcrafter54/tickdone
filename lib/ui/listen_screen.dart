@@ -86,7 +86,14 @@ class ListenScreen extends StatelessWidget {
             ),
           Expanded(
             child: RefreshIndicator(
-              onRefresh: () => context.read<AppState>().listenNeuLaden(),
+              onRefresh: () {
+                final app = context.read<AppState>();
+                // Ohne Verbindung (offline gestartet) erst anmelden – das
+                // lädt die Listen gleich mit.
+                return app.istVerbunden
+                    ? app.listenNeuLaden()
+                    : app.aktualisieren();
+              },
               child: listen.isEmpty
                   // ListView statt Text, damit Pull-to-Refresh auch bei
                   // leerer Liste funktioniert.
