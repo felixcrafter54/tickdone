@@ -42,7 +42,10 @@ class TickdoneApp extends StatelessWidget {
             ThemeWahl.dunkel => ThemeMode.dark,
             ThemeWahl.system => ThemeMode.system,
           },
-          home: const VerbindungsUeberwachung(child: StartScreen()),
+          // Um den Navigator herum, nicht als Teil einer Seite: Der
+          // Startbildschirm wird ersetzt, die Überwachung muss bleiben.
+          builder: (_, seite) => VerbindungsUeberwachung(child: seite!),
+          home: const StartScreen(),
         ),
       ),
     );

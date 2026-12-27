@@ -10,9 +10,13 @@ import '../state/app_state.dart';
 /// das Nachsynchronisieren an – so muss der Nutzer offline gesammelte
 /// Änderungen nicht von Hand hochladen.
 class VerbindungsUeberwachung extends StatefulWidget {
-  const VerbindungsUeberwachung({super.key, required this.child});
+  const VerbindungsUeberwachung(
+      {super.key, required this.child, this.waechter});
 
   final Widget child;
+
+  /// Nur für Tests austauschbar.
+  final VerbindungWaechter? waechter;
 
   @override
   State<VerbindungsUeberwachung> createState() =>
@@ -20,14 +24,22 @@ class VerbindungsUeberwachung extends StatefulWidget {
 }
 
 class _VerbindungsUeberwachungState extends State<VerbindungsUeberwachung> {
-  final VerbindungWaechter _waechter = VerbindungWaechter();
+  /// Das Netz wird oft schon gemeldet, bevor Anfragen durchkommen. Bleibt die
+  /// App danach offline, wird in diesen Abständen erneut versucht.
+  static const _wartezeiten = [
+    Duration(seconds: 3),
+    Duration(seconds: 10),
+    Duration(seconds: 30),
+  ];
+
   StreamSubscription<bool>? _abo;
+  Timer? _wiederholung;
   bool? _warOnline;
 
   @override
   void initState() {
     super.initState();
-    _abo = _waechter.online.listen(_beiVerbindungswechsel);
+    _abo = (widget.waechter ?? VerbindungWaechter()).online.listen(_beiVerbindungswechsel);
   }
 
   void _beiVerbindungswechsel(bool online) {
@@ -35,14 +47,26 @@ class _VerbindungsUeberwachungState extends State<VerbindungsUeberwachung> {
     // Ansicht neu laden (aktualisieren meldet bei Bedarf erst an, synct, lädt
     // dann frisch und löscht das Offline-Flag).
     if (online && _warOnline != true && mounted) {
-      context.read<AppState>().aktualisieren();
+      _wiederholung?.cancel();
+      unawaited(_versuche(0));
     }
+    if (!online) _wiederholung?.cancel();
     _warOnline = online;
+  }
+
+  Future<void> _versuche(int nummer) async {
+    final app = context.read<AppState>();
+    await app.aktualisieren();
+    if (!mounted || _warOnline != true || !app.offline) return;
+    if (nummer >= _wartezeiten.length) return;
+    _wiederholung?.cancel();
+    _wiederholung = Timer(_wartezeiten[nummer], () => _versuche(nummer + 1));
   }
 
   @override
   void dispose() {
     _abo?.cancel();
+    _wiederholung?.cancel();
     super.dispose();
   }
 
