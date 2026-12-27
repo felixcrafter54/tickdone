@@ -11,6 +11,8 @@ import 'dart:typed_data';
 import 'package:caldav/caldav.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:tickdone/models/aufgabe.dart';
@@ -19,6 +21,7 @@ import 'package:tickdone/services/lokaler_speicher.dart';
 import 'package:tickdone/services/sync_queue.dart';
 import 'package:tickdone/services/vtodo_patch.dart';
 import 'package:tickdone/state/app_state.dart';
+import 'package:tickdone/ui/aufgabe_detail_screen.dart';
 
 class TestServer implements HttpClientAdapter {
   final Map<String, ({String ical, String etag})> dateien = {};
@@ -408,6 +411,198 @@ void main() {
       expect(state.aufgabenFehler, isNull);
     });
 
+    test('offline: fremde Änderung an anderem Feld bleibt erhalten', () async {
+      final state = await geladenerState();
+      server.erreichbar = false;
+      await state.setzeErledigt('u1', true);
+      server.erreichbar = true;
+      fremdGeaendert();
+      await state.synchronisiereJetzt();
+
+      expect(amServer('/a/u1.ics').erledigt, isTrue);
+      expect(amServer('/a/u1.ics').notiz, 'fremd & <neu>');
+      // Auch hier sofort sichtbar.
+      expect(state.aufgabeMitUid('u1')!.notiz, 'fremd & <neu>');
+      expect(state.ausstehendeAnzahl, 0);
+    });
+
+    test('offline: mehrere Felder, auch über einen Neustart hinweg', () async {
+      final state = await geladenerState();
+      server.erreichbar = false;
+      await state.setzeTitel('u1', 'Eigen');
+      final neu = await neuerState();
+      await neu.setzeWichtig('u1', true);
+      server.erreichbar = true;
+      fremdGeaendert();
+      await neu.synchronisiereJetzt();
+
+      final a = amServer('/a/u1.ics');
+      expect((a.titel, a.wichtig, a.notiz), ('Eigen', true, 'fremd & <neu>'));
+    });
+
+    test('offline: beim selben Feld gewinnt die eigene Änderung', () async {
+      final state = await geladenerState();
+      server.erreichbar = false;
+      await state.setzeTitel('u1', 'Eigen');
+      server.erreichbar = true;
+      server.lege(
+          '/a/u1.ics', neuesVTodoIcal(uid: 'u1', titel: 'Fremder Titel'));
+      await state.synchronisiereJetzt();
+      expect(amServer('/a/u1.ics').titel, 'Eigen');
+    });
+
+    final beideFassungen = matches(RegExp(
+        r'^eigen\n\n--- Andere Version \(\d\d\.\d\d\.\d{4}, \d\d:\d\d\) ---'
+        r'\nfremd & <neu>$'));
+
+    test('Notiz offline auf beiden Seiten geändert: beide Fassungen bleiben',
+        () async {
+      final state = await geladenerState();
+      server.erreichbar = false;
+      await state.setzeNotiz('u1', 'Zwischenstand');
+      final neu = await neuerState();
+      await neu.setzeNotiz('u1', 'eigen');
+      server.erreichbar = true;
+      fremdGeaendert();
+      await neu.synchronisiereJetzt();
+
+      expect(amServer('/a/u1.ics').notiz, beideFassungen);
+      expect(neu.aufgabeMitUid('u1')!.notiz, beideFassungen);
+      expect(neu.ausstehendeAnzahl, 0);
+    });
+
+    test('Notiz online auf beiden Seiten geändert: beide Fassungen bleiben',
+        () async {
+      final state = await geladenerState();
+      fremdGeaendert();
+      await state.setzeNotiz('u1', 'eigen');
+      expect(amServer('/a/u1.ics').notiz, beideFassungen);
+      expect(state.aufgabeMitUid('u1')!.notiz, beideFassungen);
+    });
+
+    test('Notiz mehrfach offline geändert, Server unverändert: ohne Zusatz',
+        () async {
+      final state = await geladenerState();
+      server.erreichbar = false;
+      await state.setzeNotiz('u1', 'eins');
+      await state.setzeNotiz('u1', 'zwei');
+      server.erreichbar = true;
+      await state.synchronisiereJetzt();
+      expect(amServer('/a/u1.ics').notiz, 'zwei');
+    });
+
+    group('bei offener Detailansicht', () {
+      final notizFeld = find.byWidgetPredicate((w) =>
+          w is TextField && w.decoration?.hintText == 'Notiz hinzufügen …');
+      String text(WidgetTester t) =>
+          t.widget<TextField>(notizFeld).controller!.text;
+
+      Future<AppState> oeffne(WidgetTester t) async {
+        final state = (await t.runAsync(geladenerState))!;
+        await t.pumpWidget(ChangeNotifierProvider.value(
+          value: state,
+          child: const MaterialApp(home: AufgabeDetailScreen(uid: 'u1')),
+        ));
+        return state;
+      }
+
+      Future<void> fremdLaden(WidgetTester t, AppState state) async {
+        fremdGeaendert();
+        await t.runAsync(() async {
+          await state.oeffneListe(liste('a'));
+          await ruhe();
+        });
+        await t.pump();
+      }
+
+      Future<void> schliesse(WidgetTester t) async {
+        await t.runAsync(() async {
+          await t.pumpWidget(const SizedBox());
+          await ruhe();
+        });
+      }
+
+      testWidgets('unbearbeitet: Feld folgt, Schließen überschreibt nichts',
+          (t) async {
+        final state = await oeffne(t);
+        await fremdLaden(t, state);
+        expect(text(t), 'fremd & <neu>');
+        await schliesse(t);
+        expect(amServer('/a/u1.ics').notiz, 'fremd & <neu>');
+      });
+
+      testWidgets('gerade in Bearbeitung: beide Fassungen bleiben', (t) async {
+        final state = await oeffne(t);
+        await t.enterText(notizFeld, 'eigen');
+        await fremdLaden(t, state);
+        expect(text(t), 'eigen'); // Eingabe wird nicht gestört.
+        await schliesse(t);
+        expect(amServer('/a/u1.ics').notiz, beideFassungen);
+      });
+    });
+
+    test('Neuanlage, deren Antwort verloren ging, überschreibt nichts',
+        () async {
+      final state = await geladenerState();
+      server.erreichbar = false;
+      await state.erstelleAufgabe('Neu');
+      final neu = state.aufgaben.firstWhere((a) => a.titel == 'Neu');
+      await state.setzeTitel(neu.uid, 'Neu 2');
+      // Der Server hatte sie doch bekommen, ein anderes Gerät ergänzte etwas.
+      final pfad = '/a/${neu.uid}.ics';
+      server.lege(pfad, notizPatch('fremd')(neu.rohIcal));
+      server.erreichbar = true;
+      await state.synchronisiereJetzt();
+
+      expect(amServer(pfad).titel, 'Neu 2');
+      expect(amServer(pfad).notiz, 'fremd');
+      expect(state.ausstehendeAnzahl, 0);
+    });
+
+    test('ohne bekannten ETag wird nicht blind überschrieben', () async {
+      final state = await geladenerState();
+      state.aufgaben = [
+        Aufgabe.ausICalendar(server.dateien['/a/u1.ics']!.ical,
+            href: Uri.parse('https://server/a/u1.ics'))!,
+      ];
+      server.erreichbar = false;
+      await state.setzeTitel('u1', 'Eigen');
+      server.erreichbar = true;
+      fremdGeaendert();
+      await state.synchronisiereJetzt();
+      expect(amServer('/a/u1.ics').titel, 'Eigen');
+      expect(amServer('/a/u1.ics').notiz, 'fremd & <neu>');
+    });
+
+    test('Eintrag aus 1.1.5 (ohne Felder) wird weiterhin gesendet', () async {
+      await cache.speichereQueue(SyncQueue()
+        ..merkePut(
+          uid: 'u1',
+          href: 'https://server/a/u1.ics',
+          ical: neuesVTodoIcal(uid: 'u1', titel: 'Alte Version'),
+          ifMatch: '"veraltet"',
+        ));
+      final state = await neuerState();
+      await state.synchronisiereJetzt();
+      expect(amServer('/a/u1.ics').titel, 'Alte Version');
+      expect(state.ausstehendeAnzahl, 0);
+    });
+
+    test('Verschieben mit ausstehender Änderung: beide Stände, kein Duplikat',
+        () async {
+      final state = await geladenerState();
+      server.erreichbar = false;
+      await state.setzeTitel('u1', 'Eigen');
+      server.erreichbar = true;
+      fremdGeaendert();
+
+      expect(await state.verschiebeAufgabe('u1', liste('b')), isTrue);
+      expect(server.dateien.keys, ['/b/u1.ics']);
+      expect(amServer('/b/u1.ics').titel, 'Eigen');
+      expect(amServer('/b/u1.ics').notiz, 'fremd & <neu>');
+      expect(state.ausstehendeAnzahl, 0);
+    });
+
     test('Server ohne ETag beim PUT: ETag wird nachgeholt', () async {
       server.etagBeimPut = false;
       final state = await geladenerState();
@@ -440,6 +635,62 @@ void main() {
       expect(amServer('/a/u1.ics').titel, 'Eigen');
       expect(state.ausstehendeAnzahl, 0);
       expect(state.aufgabenFehler, isNull);
+    });
+
+    group('und hier nur umsortiert: bleibt gelöscht', () {
+      setUp(() => server.lege(
+          '/a/u2.ics', neuesVTodoIcal(uid: 'u2', titel: 'Zweite')));
+
+      Future<void> pruefe(AppState state) async {
+        await ruhe();
+        expect(server.dateien.keys, ['/a/u2.ics']);
+        expect(state.aufgaben.map((a) => a.uid), ['u2']);
+        expect(state.ausstehendeAnzahl, 0);
+        expect(state.aufgabenFehler, isNull);
+        // Auch nach einem Offline-Neustart nicht wieder da.
+        server.erreichbar = false;
+        expect((await neuerState()).aufgaben.map((a) => a.uid), ['u2']);
+      }
+
+      test('online', () async {
+        final state = await geladenerState();
+        server.dateien.remove('/a/u1.ics');
+        await state.ordneAufgabenNeu(0, 1);
+        await pruefe(state);
+      });
+
+      test('offline', () async {
+        final state = await geladenerState();
+        server.erreichbar = false;
+        await state.ordneAufgabenNeu(0, 1);
+        expect(state.ausstehendeAnzahl, 2);
+        server.erreichbar = true;
+        server.dateien.remove('/a/u1.ics');
+        await state.synchronisiereJetzt();
+        await pruefe(state);
+      });
+
+      test('umsortiert UND bearbeitet: Bearbeitung bleibt erhalten', () async {
+        final state = await geladenerState();
+        server.erreichbar = false;
+        await state.ordneAufgabenNeu(0, 1);
+        await state.setzeTitel('u1', 'Eigen');
+        server.erreichbar = true;
+        server.dateien.remove('/a/u1.ics');
+        await state.synchronisiereJetzt();
+        expect(amServer('/a/u1.ics').titel, 'Eigen');
+      });
+
+      test('offline neu angelegt und umsortiert wird angelegt', () async {
+        final state = await geladenerState();
+        server.erreichbar = false;
+        await state.erstelleAufgabe('Neu');
+        await state.ordneAufgabenNeu(0, 2);
+        server.erreichbar = true;
+        await state.synchronisiereJetzt();
+        expect(server.dateien, hasLength(3));
+        expect(state.ausstehendeAnzahl, 0);
+      });
     });
 
     test('auch mit "%40" im Dateinamen', () async {

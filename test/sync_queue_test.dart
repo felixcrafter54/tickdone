@@ -1,10 +1,13 @@
 // Tests für die Offline-Sync-Queue (Zusammenfassen von Änderungen je Aufgabe,
 // JSON-Round-Trip und Persistenz über LokalerSpeicher).
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:tickdone/services/lokaler_speicher.dart';
 import 'package:tickdone/services/sync_queue.dart';
+import 'package:tickdone/services/vtodo_patch.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -56,6 +59,50 @@ void main() {
       expect(q.anzahl, 2);
       q.entferne('a');
       expect(q.ausstehend.single.uid, 'b');
+    });
+  });
+
+  group('SyncQueue geänderte Felder', () {
+    void merke(SyncQueue q, Feldaenderungen? felder, {bool neu = false}) =>
+        q.merkePut(uid: 'u1', href: 'h', ical: 'X', felder: felder, neu: neu);
+
+    test('sammeln sich an, je Feld zählt der letzte Wert', () {
+      final q = SyncQueue();
+      merke(q, const {}, neu: true);
+      merke(q, Feld.titel('A'));
+      merke(q, Feld.wichtig(true));
+      merke(q, Feld.titel('B'));
+      expect(q.ausstehend.single.felder,
+          {...Feld.titel('B'), ...Feld.wichtig(true)});
+    });
+
+    test('Notiz behält die erste Basis', () {
+      final q = SyncQueue();
+      merke(q, Feld.notiz('B', basis: 'A'));
+      merke(q, Feld.titel('T'));
+      merke(q, Feld.notiz('C', basis: 'B'));
+      expect(q.ausstehend.single.felder,
+          {...Feld.titel('T'), ...Feld.notiz('C', basis: 'A')});
+    });
+
+    test('Eintrag ohne Felder (alte Version) bleibt unbekannt', () {
+      final q = SyncQueue();
+      merke(q, null);
+      merke(q, Feld.titel('A'));
+      expect(q.ausstehend.single.felder, isNull);
+    });
+
+    test('überstehen Speichern und Laden; altes Format ist lesbar', () {
+      final q = SyncQueue();
+      merke(q, {...Feld.erledigt(true), ...Feld.faellig(null)});
+      final json = jsonDecode(jsonEncode(q.zuJson())) as List<dynamic>;
+      expect(SyncQueue.ausJson(json).ausstehend.single.felder,
+          q.ausstehend.single.felder);
+
+      (json.single as Map<String, dynamic>).remove('felder');
+      final alt = SyncQueue.ausJson(json).ausstehend.single;
+      expect(alt.felder, isNull);
+      expect(alt.ical, 'X');
     });
   });
 

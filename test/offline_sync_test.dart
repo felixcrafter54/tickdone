@@ -60,7 +60,8 @@ class FakeCalDav extends CalDavService {
   }
 
   @override
-  Future<Aufgabe> speichereAenderung(Aufgabe aufgabe, IcalPatch patch) async {
+  Future<Aufgabe> speichereAenderung(Aufgabe aufgabe, IcalPatch patch,
+      {bool neuAnlegen = true}) async {
     if (wirftNetzwerkfehler) throw _fehler(fehlerStatus);
     return Aufgabe.ausICalendar(patch(aufgabe.rohIcal),
         etag: 'neu', href: aufgabe.href)!;
@@ -75,7 +76,10 @@ class FakeCalDav extends CalDavService {
 
   @override
   Future<Aufgabe> schreibeRoh(Uri href, String ical,
-      {String? ifMatch, bool ifNoneMatch = false}) async {
+      {String? ifMatch,
+      bool ifNoneMatch = false,
+      IcalPatch? beiKonflikt,
+      bool neuAnlegen = true}) async {
     if (syncFehlerStatus != null) throw _fehler(syncFehlerStatus);
     puts++;
     return Aufgabe.ausICalendar(ical, etag: 'srv', href: href)!;

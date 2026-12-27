@@ -41,13 +41,106 @@ String patcheVTodo(
   return wurzel.toString();
 }
 
-/// Abhaken bzw. wieder öffnen.
-IcalPatch erledigtPatch(bool erledigt, {DateTime? jetzt}) =>
+/// Welche Felder der Nutzer geändert hat, samt neuem Wert. Im Gegensatz zu
+/// einem [IcalPatch] lässt sich das als JSON speichern – so kann auch eine
+/// offline gemerkte Änderung später auf einen inzwischen fremd geänderten
+/// Stand angewendet werden, ohne dessen übrige Felder zu überschreiben.
+typedef Feldaenderungen = Map<String, Object?>;
+
+/// Erzeugt [Feldaenderungen]. Alle Werte sind JSON-tauglich, Zeitpunkte
+/// stehen als ISO-Text darin. Die Schlüssel stehen in gespeicherten Queues –
+/// nicht umbenennen.
+abstract final class Feld {
+  static const _erledigt = 'erledigt';
+  static const _titel = 'titel';
+  static const _notiz = 'notiz';
+  static const _notizBasis = 'notizBasis';
+  static const _faellig = 'faellig';
+  static const _sortierung = 'sortierung';
+  static const _wichtig = 'wichtig';
+  static const _meinTag = 'meinTag';
+  static const _hochgestuft = 'hochgestuft';
+
+  /// Merkt den Zeitpunkt des Abhakens (null = wieder offen), damit COMPLETED
+  /// auch bei späterem Sync stimmt.
+  static Feldaenderungen erledigt(bool wert, {DateTime? jetzt}) => {
+        _erledigt:
+            wert ? (jetzt ?? DateTime.now()).toUtc().toIso8601String() : null,
+      };
+
+  static Feldaenderungen titel(String wert) => {_titel: wert};
+
+  /// [basis] ist die Notiz, auf der die Änderung aufbaut. Steht am Server
+  /// inzwischen etwas anderes, bleiben beide Fassungen erhalten (siehe
+  /// [fuehreNotizenZusammen]); ohne [basis] wird überschrieben.
+  static Feldaenderungen notiz(String wert, {String? basis}) =>
+      {_notiz: wert, _notizBasis: ?basis};
+
+  static Feldaenderungen faellig(DateTime? wert) =>
+      {_faellig: wert?.toIso8601String()};
+  static Feldaenderungen sortierung(int wert) => {_sortierung: wert};
+  static Feldaenderungen wichtig(bool wert) => {_wichtig: wert};
+
+  /// Merkt den Tag, für den markiert wurde (null = Markierung entfernt).
+  static Feldaenderungen meinTag(bool wert, {DateTime? heute}) => {
+        _meinTag: wert ? (heute ?? DateTime.now()).toIso8601String() : null,
+      };
+
+  static Feldaenderungen hochgestuft() => {_hochgestuft: true};
+
+  /// Fasst zwei aufeinanderfolgende Änderungen zusammen: Je Feld zählt der
+  /// letzte Wert, bei der Notiz-Basis aber der ERSTE – nur ihn kennt der Server.
+  static Feldaenderungen zusammen(
+          Feldaenderungen alt, Feldaenderungen neu) =>
+      {
+        ...alt,
+        ...neu,
+        if (alt.containsKey(_notiz)) _notizBasis: ?alt[_notizBasis],
+      };
+
+  /// Ob NUR die Reihenfolge geändert wurde – keine inhaltliche Bearbeitung.
+  /// Beim Umsortieren bekommen auch unbeteiligte Aufgaben neue Werte.
+  static bool nurReihenfolge(Feldaenderungen felder) =>
+      felder.length == 1 && felder.containsKey(_sortierung);
+}
+
+/// Wendet alle [felder] auf ein iCalendar an; alles andere bleibt erhalten.
+/// Leere [felder] lassen den Text unverändert.
+IcalPatch felderPatch(Feldaenderungen felder) => (ical) {
+      DateTime? zeit(Object? wert) =>
+          wert == null ? null : DateTime.parse(wert as String);
+      var ergebnis = ical;
+      for (final MapEntry(key: feld, value: wert) in felder.entries) {
+        final patch = switch (feld) {
+          Feld._erledigt =>
+            erledigtPatch(wert != null, erledigtAm: zeit(wert)),
+          Feld._titel => titelPatch(wert as String),
+          Feld._notiz => _notizAbgleichPatch(
+              wert as String, felder[Feld._notizBasis] as String?),
+          Feld._notizBasis => (String text) => text, // gehört zu "notiz"
+          Feld._faellig => faelligPatch(zeit(wert)),
+          Feld._sortierung => sortOrderPatch(wert as int),
+          Feld._wichtig => wichtigPatch(wert as bool),
+          Feld._meinTag => meinTagPatch(wert != null, heute: zeit(wert)),
+          Feld._hochgestuft => hochstufenPatch(),
+          // Lieber hängen bleiben als eine Änderung still verlieren.
+          _ => throw FormatException('Unbekanntes Feld: $feld'),
+        };
+        ergebnis = patch(ergebnis);
+      }
+      return ergebnis;
+    };
+
+/// Abhaken bzw. wieder öffnen. [erledigtAm]: abweichender Zeitpunkt für
+/// COMPLETED (offline abgehakt, später synchronisiert).
+IcalPatch erledigtPatch(bool erledigt,
+        {DateTime? jetzt, DateTime? erledigtAm}) =>
     (ical) => patcheVTodo(ical, (vtodo) {
           if (erledigt) {
             vtodo.status = TodoStatus.completed;
             vtodo.percentComplete = 100;
-            vtodo.completed = (jetzt ?? DateTime.now()).toUtc();
+            vtodo.completed =
+                (erledigtAm ?? jetzt ?? DateTime.now()).toUtc();
           } else {
             vtodo.status = TodoStatus.needsAction;
             vtodo.percentComplete = null;
@@ -63,6 +156,39 @@ IcalPatch titelPatch(String titel) =>
 IcalPatch notizPatch(String notiz) => (ical) => patcheVTodo(
     ical,
     (vtodo) => _setzeText(vtodo, 'DESCRIPTION', notiz.isEmpty ? null : notiz));
+
+IcalPatch _notizAbgleichPatch(String eigene, String? basis) => (ical) {
+      if (basis == null) return notizPatch(eigene)(ical);
+      final fremde = Aufgabe.ausICalendar(ical)?.notiz ?? '';
+      return notizPatch(fuehreNotizenZusammen(
+          basis: basis, eigene: eigene, fremde: fremde))(ical);
+    };
+
+/// Führt zwei Fassungen einer Notiz zusammen, die beide auf [basis] aufbauen.
+/// Hat nur eine Seite etwas geändert, zählt diese. Haben beide etwas anderes
+/// geschrieben, steht die eigene Fassung oben und die fremde darunter – Text
+/// geht nie still verloren. Eine geleerte Notiz weicht der geänderten.
+String fuehreNotizenZusammen({
+  required String basis,
+  required String eigene,
+  required String fremde,
+  DateTime? jetzt,
+}) {
+  // Zeilenenden und Rand-Leerraum sind kein inhaltlicher Unterschied.
+  String norm(String text) => text.replaceAll('\r\n', '\n').trim();
+  final e = norm(eigene), f = norm(fremde), b = norm(basis);
+  if (f == b || f.isEmpty) return eigene;
+  if (e == f || e == b || e.isEmpty) return fremde;
+  const marke = '--- Andere Version (';
+  // Schon zusammengeführt, nur die Antwort des Servers ging verloren.
+  if (f.startsWith('$e\n\n$marke')) return fremde;
+
+  final z = jetzt ?? DateTime.now();
+  String zwei(int n) => n.toString().padLeft(2, '0');
+  final zeit = '${zwei(z.day)}.${zwei(z.month)}.${z.year}, '
+      '${zwei(z.hour)}:${zwei(z.minute)}';
+  return '$e\n\n$marke$zeit) ---\n$f';
+}
 
 /// Setzt eine Text-Property mit vollständigem RFC-5545-Escaping.
 /// (Die Setter des Pakets escapen Semikolon und Backslash nicht.)

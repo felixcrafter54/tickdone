@@ -18,6 +18,14 @@ class NichtErreichbarFehler implements Exception {
   String toString() => meldung;
 }
 
+/// Die Aufgabe wurde am Server gelöscht und soll nicht neu angelegt werden.
+class AmServerGeloescht implements Exception {
+  const AmServerGeloescht();
+
+  @override
+  String toString() => 'Die Aufgabe wurde am Server gelöscht.';
+}
+
 /// Ob ein Fehler ein Verbindungsproblem ist (offline) oder eine echte
 /// Antwort des Servers.
 ///
@@ -278,7 +286,9 @@ class CalDavService {
   /// zwischenzeitlich gespeichert): Objekt frisch holen, [patch] erneut
   /// anwenden, nochmal speichern. Wurde sie am Server gelöscht, wird sie mit
   /// der Änderung neu angelegt – eine Bearbeitung geht nie still verloren.
-  Future<Aufgabe> speichereAenderung(Aufgabe aufgabe, IcalPatch patch) async {
+  /// Mit [neuAnlegen] false bleibt sie gelöscht ([AmServerGeloescht]).
+  Future<Aufgabe> speichereAenderung(Aufgabe aufgabe, IcalPatch patch,
+      {bool neuAnlegen = true}) async {
     final href = aufgabe.href;
     if (href == null) {
       throw StateError('Aufgabe ohne href kann nicht gespeichert werden.');
@@ -289,6 +299,7 @@ class CalDavService {
       if (fehler.response?.statusCode != 412) rethrow;
       final frisch = await _holeAufgabe(href);
       if (frisch == null) {
+        if (!neuAnlegen) throw const AmServerGeloescht();
         return _putRoh(href, patch(aufgabe.rohIcal), ifNoneMatch: true);
       }
       return _putAufgabe(href, patch(frisch.ical), frisch.etag);
@@ -333,25 +344,44 @@ class CalDavService {
   /// die die konkrete Absicht (nicht den Patch) gespeichert hat.
   ///
   /// [ifNoneMatch] true = Neuanlage (`If-None-Match: *`). Bei 412 (jemand
-  /// anders hat zwischenzeitlich geschrieben) wird der aktuelle ETag frisch
-  /// geholt und EINMAL überschrieben – für nachgeholte Offline-Änderungen gilt
-  /// bewusst "last write wins". Wurde die Aufgabe am Server gelöscht, wird
-  /// sie neu angelegt (sonst bliebe die Änderung für immer hängen).
+  /// anders hat zwischenzeitlich geschrieben) wird der aktuelle Stand frisch
+  /// geholt und [beiKonflikt] darauf angewendet – so bleiben fremde Änderungen
+  /// an anderen Feldern erhalten; beim selben Feld gewinnt die eigene. Ohne
+  /// [beiKonflikt] wird der fremde Stand mit [ical] überschrieben. Wurde die Aufgabe am Server gelöscht, wird
+  /// sie neu angelegt (sonst bliebe die Änderung für immer hängen) – außer
+  /// [neuAnlegen] ist false, dann [AmServerGeloescht].
   Future<Aufgabe> schreibeRoh(
     Uri href,
     String ical, {
     String? ifMatch,
     bool ifNoneMatch = false,
+    IcalPatch? beiKonflikt,
+    bool neuAnlegen = true,
   }) async {
-    try {
-      return await _putRoh(href, ical,
-          ifMatch: ifNoneMatch ? null : ifMatch, ifNoneMatch: ifNoneMatch);
-    } on DioException catch (fehler) {
-      if (fehler.response?.statusCode != 412) rethrow;
-      final frisch = await _holeAufgabe(href);
-      if (frisch == null) return _putRoh(href, ical, ifNoneMatch: true);
-      return _putRoh(href, ical, ifMatch: frisch.etag);
+    // Ohne bekannten ETag würde ein PUT blind überschreiben – dann gleich mit
+    // dem aktuellen Stand abgleichen.
+    final blind = ifMatch == null && !ifNoneMatch && beiKonflikt != null;
+    if (!blind) {
+      try {
+        return await _putRoh(href, ical,
+            ifMatch: ifNoneMatch ? null : ifMatch, ifNoneMatch: ifNoneMatch);
+      } on DioException catch (fehler) {
+        if (fehler.response?.statusCode != 412) rethrow;
+      }
     }
+    final frisch = await _holeAufgabe(href);
+    if (frisch == null) {
+      if (!neuAnlegen) throw const AmServerGeloescht();
+      return _putRoh(href, ical, ifNoneMatch: true);
+    }
+    final neu = beiKonflikt == null ? ical : beiKonflikt(frisch.ical);
+    if (neu == frisch.ical) {
+      // Nichts zu ändern, z.B. Neuanlage, deren Antwort verloren ging.
+      final da =
+          Aufgabe.ausICalendar(frisch.ical, etag: frisch.etag, href: href);
+      if (da != null) return da;
+    }
+    return _putRoh(href, neu, ifMatch: frisch.etag);
   }
 
   Future<Aufgabe> _putRoh(
