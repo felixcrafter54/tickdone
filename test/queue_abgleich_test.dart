@@ -2,7 +2,8 @@
 // müssen sich mit der Sync-Queue abgleichen – sonst gehen Änderungen verloren.
 //
 // Der Server ist ein kleiner HTTP-Nachbau mit ETags; der echte CalDavService
-// (If-Match, 412-Behandlung) läuft also mit.
+// (If-Match, 412-Behandlung) läuft also mit. Wie in der Web-Version hinter
+// nginx liefert GET nur die index.html, nie eine Aufgabe.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
@@ -22,6 +23,9 @@ import 'package:tickdone/state/app_state.dart';
 class TestServer implements HttpClientAdapter {
   final Map<String, ({String ical, String etag})> dateien = {};
   bool erreichbar = true;
+
+  /// false = Server schickt beim PUT keinen ETag mit (erlaubt).
+  bool etagBeimPut = true;
   int _zaehler = 0;
 
   /// Methode, die beim nächsten Aufruf angehalten wird, bis [weiter] fertig ist.
@@ -59,14 +63,32 @@ class TestServer implements HttpClientAdapter {
     switch (o.method) {
       case 'PUT':
         lege(pfad, text);
-        return antwort(201, '', dateien[pfad]!.etag);
+        return antwort(201, '', etagBeimPut ? dateien[pfad]!.etag : null);
       case 'DELETE':
         if (da == null) return antwort(404);
         dateien.remove(pfad);
         return antwort(204);
+      case 'REPORT':
+        return antwort(207, _multiget(text));
+      case 'GET':
+        return antwort(200, '<!DOCTYPE html><html></html>', '"index"');
       default:
-        return da == null ? antwort(404) : antwort(200, da.ical, da.etag);
+        return antwort(405);
     }
+  }
+
+  String _multiget(String anfrage) {
+    final href = RegExp('<D:href>(.*?)</D:href>').firstMatch(anfrage)![1]!;
+    final da = dateien[Uri.decodeFull(href)];
+    final inhalt = da == null
+        ? '<D:status>HTTP/1.1 404 Not Found</D:status>'
+        : '<D:propstat><D:prop><D:getetag>${da.etag}</D:getetag>'
+            '<C:calendar-data>${const HtmlEscape().convert(da.ical)}'
+            '</C:calendar-data></D:prop>'
+            '<D:status>HTTP/1.1 200 OK</D:status></D:propstat>';
+    return '<?xml version="1.0"?><D:multistatus xmlns:D="DAV:" '
+        'xmlns:C="urn:ietf:params:xml:ns:caldav"><D:response>'
+        '<D:href>$href</D:href>$inhalt</D:response></D:multistatus>';
   }
 
   @override
@@ -352,6 +374,98 @@ void main() {
     await Future.wait([erste, zweite]);
 
     expect(amServer('/a/u1.ics').notiz, 'Notiz');
+  });
+
+  group('Konflikte mit anderen Geräten', () {
+    void fremdGeaendert() => server.lege(
+        '/a/u1.ics',
+        notizPatch('fremd & <neu>')(
+            neuesVTodoIcal(uid: 'u1', titel: 'Alt')));
+
+    test('online: eigene Änderung wird auf den fremden Stand angewendet',
+        () async {
+      final state = await geladenerState();
+      fremdGeaendert();
+      await state.setzeTitel('u1', 'Eigen');
+
+      expect(amServer('/a/u1.ics').titel, 'Eigen');
+      expect(amServer('/a/u1.ics').notiz, 'fremd & <neu>');
+      expect(state.ausstehendeAnzahl, 0);
+      expect(state.aufgabenFehler, isNull);
+    });
+
+    test('offline: nachgeholte Änderung bleibt nicht in der Queue hängen',
+        () async {
+      final state = await geladenerState();
+      server.erreichbar = false;
+      await state.setzeTitel('u1', 'Eigen');
+      server.erreichbar = true;
+      fremdGeaendert();
+      await state.synchronisiereJetzt();
+
+      expect(amServer('/a/u1.ics').titel, 'Eigen');
+      expect(state.ausstehendeAnzahl, 0);
+      expect(state.aufgabenFehler, isNull);
+    });
+
+    test('Server ohne ETag beim PUT: ETag wird nachgeholt', () async {
+      server.etagBeimPut = false;
+      final state = await geladenerState();
+      await state.setzeTitel('u1', 'Eigen');
+
+      expect(state.ausstehendeAnzahl, 0);
+      expect(state.aufgabeMitUid('u1')!.etag, server.dateien['/a/u1.ics']!.etag);
+    });
+  });
+
+  group('Aufgabe am Server gelöscht', () {
+    test('online geändert: wird mit der Änderung neu angelegt', () async {
+      final state = await geladenerState();
+      server.dateien.clear();
+      await state.setzeTitel('u1', 'Eigen');
+
+      expect(amServer('/a/u1.ics').titel, 'Eigen');
+      expect(state.ausstehendeAnzahl, 0);
+    });
+
+    test('offline geändert: Eintrag blockiert nicht, Änderung bleibt',
+        () async {
+      final state = await geladenerState();
+      server.erreichbar = false;
+      await state.setzeTitel('u1', 'Eigen');
+      server.erreichbar = true;
+      server.dateien.clear();
+      await state.synchronisiereJetzt();
+
+      expect(amServer('/a/u1.ics').titel, 'Eigen');
+      expect(state.ausstehendeAnzahl, 0);
+      expect(state.aufgabenFehler, isNull);
+    });
+
+    test('auch mit "%40" im Dateinamen', () async {
+      const pfad = '/a/x@tickdone.ics';
+      server.lege(pfad, neuesVTodoIcal(uid: 'x', titel: 'Alt'));
+      final state = await geladenerState();
+      server.lege(pfad, neuesVTodoIcal(uid: 'x', titel: 'Fremd'));
+      await state.setzeTitel('x', 'Eigen');
+      expect(amServer(pfad).titel, 'Eigen');
+      server.dateien.remove(pfad);
+      await state.setzeTitel('x', 'Wieder da');
+      expect(amServer(pfad).titel, 'Wieder da');
+    });
+
+    test('offline ebenfalls gelöscht: gilt als erledigt', () async {
+      final state = await geladenerState();
+      server.erreichbar = false;
+      await state.loescheAufgabe('u1');
+      server.erreichbar = true;
+      server.dateien.clear();
+      await state.synchronisiereJetzt();
+
+      expect(server.dateien, isEmpty);
+      expect(state.ausstehendeAnzahl, 0);
+      expect(state.aufgabenFehler, isNull);
+    });
   });
 
   test('bestaetige lässt einen inzwischen ersetzten Eintrag stehen', () {

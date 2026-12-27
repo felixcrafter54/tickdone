@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:caldav/caldav.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:xml/xml.dart';
 
 import '../models/aufgabe.dart';
 import 'vtodo_patch.dart';
@@ -275,7 +276,8 @@ class CalDavService {
   /// Ablauf nach Spec, Abschnitt 2: Roh-iCalendar patchen (SEQUENCE +1,
   /// LAST-MODIFIED), PUT mit ETag als If-Match. Bei 412 (jemand anders hat
   /// zwischenzeitlich gespeichert): Objekt frisch holen, [patch] erneut
-  /// anwenden, nochmal speichern.
+  /// anwenden, nochmal speichern. Wurde sie am Server gelöscht, wird sie mit
+  /// der Änderung neu angelegt – eine Bearbeitung geht nie still verloren.
   Future<Aufgabe> speichereAenderung(Aufgabe aufgabe, IcalPatch patch) async {
     final href = aufgabe.href;
     if (href == null) {
@@ -286,6 +288,9 @@ class CalDavService {
     } on DioException catch (fehler) {
       if (fehler.response?.statusCode != 412) rethrow;
       final frisch = await _holeAufgabe(href);
+      if (frisch == null) {
+        return _putRoh(href, patch(aufgabe.rohIcal), ifNoneMatch: true);
+      }
       return _putAufgabe(href, patch(frisch.ical), frisch.etag);
     }
   }
@@ -330,7 +335,8 @@ class CalDavService {
   /// [ifNoneMatch] true = Neuanlage (`If-None-Match: *`). Bei 412 (jemand
   /// anders hat zwischenzeitlich geschrieben) wird der aktuelle ETag frisch
   /// geholt und EINMAL überschrieben – für nachgeholte Offline-Änderungen gilt
-  /// bewusst "last write wins".
+  /// bewusst "last write wins". Wurde die Aufgabe am Server gelöscht, wird
+  /// sie neu angelegt (sonst bliebe die Änderung für immer hängen).
   Future<Aufgabe> schreibeRoh(
     Uri href,
     String ical, {
@@ -343,6 +349,7 @@ class CalDavService {
     } on DioException catch (fehler) {
       if (fehler.response?.statusCode != 412) rethrow;
       final frisch = await _holeAufgabe(href);
+      if (frisch == null) return _putRoh(href, ical, ifNoneMatch: true);
       return _putRoh(href, ical, ifMatch: frisch.etag);
     }
   }
@@ -362,8 +369,9 @@ class CalDavService {
     final neuerEtag = antwort.headers.value('etag');
     if (neuerEtag == null) {
       final frisch = await _holeAufgabe(href);
-      final aufgabe =
-          Aufgabe.ausICalendar(frisch.ical, etag: frisch.etag, href: href);
+      final aufgabe = frisch == null
+          ? null
+          : Aufgabe.ausICalendar(frisch.ical, etag: frisch.etag, href: href);
       if (aufgabe != null) return aufgabe;
     }
     return Aufgabe.ausICalendar(ical, etag: neuerEtag, href: href)!;
@@ -378,9 +386,10 @@ class CalDavService {
     } on DioException catch (fehler) {
       final status = fehler.response?.statusCode;
       if (status == 404) return;
-      if (status == 412) {
-        await client.webdavClient.delete(href.toString());
-        return;
+      if (status == 412 && ifMatch != null) {
+        // Auf eine schon gelöschte Aufgabe antworten Server bei If-Match mit
+        // 412 – der zweite Versuch liefert dann 404.
+        return loescheHref(href, null);
       }
       rethrow;
     }
@@ -397,21 +406,56 @@ class CalDavService {
     if (neuerEtag == null) {
       // Server liefert beim PUT keinen ETag – Stand frisch holen.
       final frisch = await _holeAufgabe(href);
-      final aufgabe =
-          Aufgabe.ausICalendar(frisch.ical, etag: frisch.etag, href: href);
+      final aufgabe = frisch == null
+          ? null
+          : Aufgabe.ausICalendar(frisch.ical, etag: frisch.etag, href: href);
       if (aufgabe != null) return aufgabe;
     }
     return Aufgabe.ausICalendar(ical, etag: neuerEtag, href: href)!;
   }
 
-  /// Holt das aktuelle iCalendar + ETag einer einzelnen Aufgabe.
-  Future<({String ical, String? etag})> _holeAufgabe(Uri href) async {
-    final antwort = await client.webdavClient.get(href.toString());
+  /// Holt das aktuelle iCalendar + ETag einer einzelnen Aufgabe – null, wenn
+  /// es sie am Server nicht (mehr) gibt.
+  ///
+  /// Bewusst per REPORT (calendar-multiget) statt GET: In der Web-Version
+  /// beantwortet nginx GET mit der App selbst (index.html) und reicht nur die
+  /// WebDAV-Methoden an den CalDAV-Server durch.
+  Future<({String ical, String? etag})?> _holeAufgabe(Uri href) async {
+    final anfrage = XmlBuilder()
+      ..processing('xml', 'version="1.0" encoding="utf-8"');
+    anfrage.element('C:calendar-multiget', attributes: {
+      'xmlns:D': _davNs,
+      'xmlns:C': _caldavNs,
+    }, nest: () {
+      anfrage.element('D:prop', nest: () {
+        anfrage.element('D:getetag');
+        anfrage.element('C:calendar-data');
+      });
+      anfrage.element('D:href', nest: href.path);
+    });
+    final antwort = await client.webdavClient.report(
+      href.resolve('.').toString(),
+      body: anfrage.buildDocument().toXmlString(),
+    );
+    final dokument = XmlDocument.parse(antwort.data ?? '');
+    // Genau eine Ressource angefragt: Fehlt calendar-data, meldet der Server
+    // sie als nicht vorhanden (404 je Eintrag oder leere Antwort).
+    final ical = dokument
+        .findAllElements('calendar-data', namespace: _caldavNs)
+        .firstOrNull
+        ?.innerText;
+    if (ical == null || ical.trim().isEmpty) return null;
     return (
-      ical: antwort.data ?? '',
-      etag: antwort.headers.value('etag'),
+      ical: ical,
+      etag: dokument
+          .findAllElements('getetag', namespace: _davNs)
+          .firstOrNull
+          ?.innerText,
     );
   }
+
+  static const _davNs = 'DAV:';
+  static const _caldavNs = 'urn:ietf:params:xml:ns:caldav';
 
   /// Verbindung schließen und Zustand zurücksetzen.
   void trennen() {
