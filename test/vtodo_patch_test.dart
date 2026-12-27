@@ -1,4 +1,6 @@
 // Tests für das verlustfreie Patchen von VTODO-iCalendar.
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:tickdone/models/aufgabe.dart';
@@ -111,6 +113,63 @@ void main() {
 
       final ohneDatum = faelligPatch(null)(mitDatum);
       expect(ohneDatum, isNot(contains('DUE')));
+    });
+  });
+
+  group('felderPatch', () {
+    test('entspricht nach JSON-Umweg den einzelnen Patches', () {
+      final faellig = DateTime(2026, 8, 1, 12);
+      final felder = jsonDecode(jsonEncode({
+        ...Feld.titel('Neu; mit, Zeichen'),
+        ...Feld.notiz('Notiz'),
+        ...Feld.faellig(faellig),
+        ...Feld.sortierung(4096),
+        ...Feld.wichtig(true),
+        ...Feld.meinTag(true),
+        ...Feld.erledigt(true, jetzt: DateTime.utc(2026, 7, 1, 8)),
+        ...Feld.hochgestuft(),
+      })) as Map<String, dynamic>;
+      final ical = felderPatch(felder)(beispielIcal);
+      final a = Aufgabe.ausICalendar(ical)!;
+
+      expect(a.titel, 'Neu; mit, Zeichen');
+      expect(a.notiz, 'Notiz');
+      expect(a.faellig, faellig);
+      expect(a.sortOrder, 4096);
+      expect(a.wichtig, isTrue);
+      expect(a.meinTag, isTrue);
+      expect(a.erledigt, isTrue);
+      expect(a.parentUid, isNull);
+      // Zeitpunkt des Abhakens, nicht des Syncs.
+      expect(ical, contains('COMPLETED:20260701T080000Z'));
+    });
+
+    test('Entfernen und Zurücksetzen', () {
+      final voll = felderPatch({
+        ...Feld.notiz('N'),
+        ...Feld.faellig(DateTime(2026, 8, 1)),
+        ...Feld.erledigt(true),
+        ...Feld.meinTag(true),
+        ...Feld.wichtig(true),
+      })(beispielIcal);
+      final a = Aufgabe.ausICalendar(felderPatch({
+        ...Feld.notiz(''),
+        ...Feld.faellig(null),
+        ...Feld.erledigt(false),
+        ...Feld.meinTag(false),
+        ...Feld.wichtig(false),
+      })(voll))!;
+      expect(a.notiz, isEmpty);
+      expect(a.faellig, isNull);
+      expect(a.erledigt, isFalse);
+      expect(a.meinTag, isFalse);
+      expect(a.wichtig, isFalse);
+    });
+
+    test('ohne Felder unverändert, unbekanntes Feld ist ein Fehler', () {
+      expect(felderPatch(const {})(beispielIcal), beispielIcal);
+      expect(() => felderPatch(const {'zukunft': 1})(beispielIcal),
+          throwsFormatException);
     });
   });
 

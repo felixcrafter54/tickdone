@@ -1,10 +1,13 @@
 // Offline-Sync-Queue: sammelt Änderungen, die (noch) nicht zum Server
 // geschrieben werden konnten, damit sie später verlustfrei nachgeholt werden.
 //
-// Bewusst kein Patch-Objekt (Patches sind Funktionen, nicht serialisierbar).
-// Stattdessen wird die konkrete HTTP-Absicht gespeichert: das fertige
-// Ziel-iCalendar (das die App bei optimistischen Updates ohnehin baut) plus
-// href und ETag-Vorbedingung. So überlebt eine Änderung auch einen Neustart.
+// Gespeichert wird die konkrete HTTP-Absicht: das fertige Ziel-iCalendar (das
+// die App bei optimistischen Updates ohnehin baut) plus href und ETag-
+// Vorbedingung. Dazu die geänderten Felder – hat inzwischen ein anderes Gerät
+// gespeichert, werden nur sie auf dessen Stand angewendet. So überlebt eine
+// Änderung auch einen Neustart.
+
+import 'vtodo_patch.dart';
 
 /// Art einer ausstehenden Änderung.
 enum AenderungsArt {
@@ -36,6 +39,11 @@ class AusstehendeAenderung {
   /// true = Neuanlage: PUT mit `If-None-Match: *` (darf nichts überschreiben).
   final bool neu;
 
+  /// Nur die vom Nutzer geänderten Felder – für den Konfliktfall. Leer bei
+  /// einer unveränderten Neuanlage; null, wenn unbekannt (Einträge aus
+  /// Version 1.1.5 und älter), dann gewinnt im Konflikt [ical] als Ganzes.
+  final Feldaenderungen? felder;
+
   /// Zeitpunkt der ersten Erfassung (Reihenfolge/Debug).
   final DateTime erstellt;
 
@@ -46,6 +54,7 @@ class AusstehendeAenderung {
     this.ical,
     this.ifMatch,
     this.neu = false,
+    this.felder,
     required this.erstellt,
   });
 
@@ -56,6 +65,7 @@ class AusstehendeAenderung {
         'ical': ical,
         'ifMatch': ifMatch,
         'neu': neu,
+        'felder': felder,
         'erstellt': erstellt.toIso8601String(),
       };
 
@@ -70,6 +80,7 @@ class AusstehendeAenderung {
         ical: j['ical'] as String?,
         ifMatch: j['ifMatch'] as String?,
         neu: j['neu'] as bool? ?? false,
+        felder: j['felder'] as Map<String, dynamic>?,
         erstellt: DateTime.tryParse(j['erstellt'] as String? ?? '') ??
             DateTime.fromMillisecondsSinceEpoch(0),
       );
@@ -97,17 +108,29 @@ class SyncQueue {
   /// Anlegen/Ändern vormerken. Bei bereits vorhandener Änderung derselben
   /// Aufgabe wird zusammengefasst: Eine Neuanlage bleibt Neuanlage, sonst wird
   /// der zuerst bekannte Server-ETag beibehalten und nur das iCal aktualisiert.
+  /// Die geänderten [felder] sammeln sich an, je Feld zählt der letzte Wert.
   void merkePut({
     required String uid,
     required String href,
     required String ical,
     String? ifMatch,
     bool neu = false,
+    Feldaenderungen? felder,
     DateTime? jetzt,
   }) {
     final index = _indexVon(uid);
     if (index >= 0) {
       final alt = _liste[index];
+      // Kennt eine der beiden Änderungen ihre Felder nicht, wäre die Summe
+      // unvollständig – dann lieber als unbekannt führen.
+      final Feldaenderungen? alleFelder;
+      if (alt.art == AenderungsArt.loeschen) {
+        alleFelder = felder;
+      } else if (alt.felder == null || felder == null) {
+        alleFelder = null;
+      } else {
+        alleFelder = {...alt.felder!, ...felder};
+      }
       final bleibtNeu = (alt.art == AenderungsArt.put && alt.neu) || neu;
       _liste[index] = AusstehendeAenderung(
         art: AenderungsArt.put,
@@ -115,6 +138,7 @@ class SyncQueue {
         href: href,
         ical: ical,
         neu: bleibtNeu,
+        felder: alleFelder,
         // Neuanlage hat keinen ETag; sonst den bereits gemerkten behalten.
         ifMatch: bleibtNeu
             ? null
@@ -128,6 +152,7 @@ class SyncQueue {
         href: href,
         ical: ical,
         neu: neu,
+        felder: felder,
         ifMatch: neu ? null : ifMatch,
         erstellt: jetzt ?? DateTime.now(),
       ));

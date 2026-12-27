@@ -408,6 +408,107 @@ void main() {
       expect(state.aufgabenFehler, isNull);
     });
 
+    test('offline: fremde Änderung an anderem Feld bleibt erhalten', () async {
+      final state = await geladenerState();
+      server.erreichbar = false;
+      await state.setzeErledigt('u1', true);
+      server.erreichbar = true;
+      fremdGeaendert();
+      await state.synchronisiereJetzt();
+
+      expect(amServer('/a/u1.ics').erledigt, isTrue);
+      expect(amServer('/a/u1.ics').notiz, 'fremd & <neu>');
+      // Auch hier sofort sichtbar.
+      expect(state.aufgabeMitUid('u1')!.notiz, 'fremd & <neu>');
+      expect(state.ausstehendeAnzahl, 0);
+    });
+
+    test('offline: mehrere Felder, auch über einen Neustart hinweg', () async {
+      final state = await geladenerState();
+      server.erreichbar = false;
+      await state.setzeTitel('u1', 'Eigen');
+      final neu = await neuerState();
+      await neu.setzeWichtig('u1', true);
+      server.erreichbar = true;
+      fremdGeaendert();
+      await neu.synchronisiereJetzt();
+
+      final a = amServer('/a/u1.ics');
+      expect((a.titel, a.wichtig, a.notiz), ('Eigen', true, 'fremd & <neu>'));
+    });
+
+    test('offline: beim selben Feld gewinnt die eigene Änderung', () async {
+      final state = await geladenerState();
+      server.erreichbar = false;
+      await state.setzeNotiz('u1', 'eigen');
+      server.erreichbar = true;
+      fremdGeaendert();
+      await state.synchronisiereJetzt();
+      expect(amServer('/a/u1.ics').notiz, 'eigen');
+    });
+
+    test('Neuanlage, deren Antwort verloren ging, überschreibt nichts',
+        () async {
+      final state = await geladenerState();
+      server.erreichbar = false;
+      await state.erstelleAufgabe('Neu');
+      final neu = state.aufgaben.firstWhere((a) => a.titel == 'Neu');
+      await state.setzeTitel(neu.uid, 'Neu 2');
+      // Der Server hatte sie doch bekommen, ein anderes Gerät ergänzte etwas.
+      final pfad = '/a/${neu.uid}.ics';
+      server.lege(pfad, notizPatch('fremd')(neu.rohIcal));
+      server.erreichbar = true;
+      await state.synchronisiereJetzt();
+
+      expect(amServer(pfad).titel, 'Neu 2');
+      expect(amServer(pfad).notiz, 'fremd');
+      expect(state.ausstehendeAnzahl, 0);
+    });
+
+    test('ohne bekannten ETag wird nicht blind überschrieben', () async {
+      final state = await geladenerState();
+      state.aufgaben = [
+        Aufgabe.ausICalendar(server.dateien['/a/u1.ics']!.ical,
+            href: Uri.parse('https://server/a/u1.ics'))!,
+      ];
+      server.erreichbar = false;
+      await state.setzeTitel('u1', 'Eigen');
+      server.erreichbar = true;
+      fremdGeaendert();
+      await state.synchronisiereJetzt();
+      expect(amServer('/a/u1.ics').titel, 'Eigen');
+      expect(amServer('/a/u1.ics').notiz, 'fremd & <neu>');
+    });
+
+    test('Eintrag aus 1.1.5 (ohne Felder) wird weiterhin gesendet', () async {
+      await cache.speichereQueue(SyncQueue()
+        ..merkePut(
+          uid: 'u1',
+          href: 'https://server/a/u1.ics',
+          ical: neuesVTodoIcal(uid: 'u1', titel: 'Alte Version'),
+          ifMatch: '"veraltet"',
+        ));
+      final state = await neuerState();
+      await state.synchronisiereJetzt();
+      expect(amServer('/a/u1.ics').titel, 'Alte Version');
+      expect(state.ausstehendeAnzahl, 0);
+    });
+
+    test('Verschieben mit ausstehender Änderung: beide Stände, kein Duplikat',
+        () async {
+      final state = await geladenerState();
+      server.erreichbar = false;
+      await state.setzeTitel('u1', 'Eigen');
+      server.erreichbar = true;
+      fremdGeaendert();
+
+      expect(await state.verschiebeAufgabe('u1', liste('b')), isTrue);
+      expect(server.dateien.keys, ['/b/u1.ics']);
+      expect(amServer('/b/u1.ics').titel, 'Eigen');
+      expect(amServer('/b/u1.ics').notiz, 'fremd & <neu>');
+      expect(state.ausstehendeAnzahl, 0);
+    });
+
     test('Server ohne ETag beim PUT: ETag wird nachgeholt', () async {
       server.etagBeimPut = false;
       final state = await geladenerState();

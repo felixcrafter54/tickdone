@@ -179,19 +179,24 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  Future<void> _verarbeiteAenderung(AusstehendeAenderung aenderung) async {
+  /// Sendet eine ausstehende Änderung. Liefert den neuen Serverstand (null
+  /// beim Löschen).
+  Future<Aufgabe?> _verarbeiteAenderung(AusstehendeAenderung aenderung) async {
     final href = Uri.parse(aenderung.href);
     if (aenderung.art == AenderungsArt.loeschen) {
       await _caldav.loescheHref(href, aenderung.ifMatch);
-      return;
+      return null;
     }
+    final felder = aenderung.felder;
     final gespeichert = await _caldav.schreibeRoh(
       href,
       aenderung.ical!,
       ifMatch: aenderung.ifMatch,
       ifNoneMatch: aenderung.neu,
+      beiKonflikt: felder == null ? null : felderPatch(felder),
     );
     _ersetzeAufgabe(gespeichert);
+    return gespeichert;
   }
 
   /// Ob eine Ressource direkt in dieser Liste liegt. Verglichen werden die
@@ -1027,7 +1032,7 @@ class AppState extends ChangeNotifier {
         uid,
         lokal: (a) =>
             a.kopieMit(erledigt: erledigt, prozent: erledigt ? 100 : 0),
-        patch: erledigtPatch(erledigt),
+        felder: Feld.erledigt(erledigt),
       );
 
   /// Titel ändern (Auto-Save beim Verlassen des Feldes).
@@ -1039,7 +1044,7 @@ class AppState extends ChangeNotifier {
     return _aendereUndSpeichere(
       uid,
       lokal: (a) => a.kopieMit(titel: bereinigt),
-      patch: titelPatch(bereinigt),
+      felder: Feld.titel(bereinigt),
     );
   }
 
@@ -1049,7 +1054,7 @@ class AppState extends ChangeNotifier {
     return _aendereUndSpeichere(
       uid,
       lokal: (a) => a.kopieMit(notiz: notiz),
-      patch: notizPatch(notiz),
+      felder: Feld.notiz(notiz),
     );
   }
 
@@ -1060,7 +1065,7 @@ class AppState extends ChangeNotifier {
         lokal: (a) => datum == null
             ? a.kopieMit(faelligEntfernen: true)
             : a.kopieMit(faellig: datum),
-        patch: faelligPatch(datum),
+        felder: Feld.faellig(datum),
       );
 
   /// Aufgabe per Drag & Drop umsortieren (nur in Sortierung "Manuell").
@@ -1105,7 +1110,7 @@ class AppState extends ChangeNotifier {
     // Einzelschritte mehr).
     await Future.wait([
       for (final eintrag in zuSpeichern.entries)
-        _speichereNur(eintrag.key, sortOrderPatch(eintrag.value)),
+        _speichereNur(eintrag.key, Feld.sortierung(eintrag.value)),
     ]);
   }
 
@@ -1117,7 +1122,7 @@ class AppState extends ChangeNotifier {
           prioritaet: wichtig ? 1 : 0,
           favorit: wichtig ? null : false,
         ),
-        patch: wichtigPatch(wichtig),
+        felder: Feld.wichtig(wichtig),
       );
 
   /// "Mein Tag" setzen/entfernen (sofort speichern).
@@ -1126,7 +1131,7 @@ class AppState extends ChangeNotifier {
       _aendereUndSpeichere(
         uid,
         lokal: (a) => a.kopieMit(meinTag: meinTag),
-        patch: meinTagPatch(meinTag),
+        felder: Feld.meinTag(meinTag),
       );
 
   /// Neue Aufgabe (oder mit [parentUid] einen Schritt) anlegen.
@@ -1176,6 +1181,7 @@ class AppState extends ChangeNotifier {
               href: href.toString(),
               ical: ical,
               neu: true,
+              felder: const {},
             ));
         if (!_istNetzwerkfehler(fehler)) {
           aufgabenFehler =
@@ -1233,7 +1239,7 @@ class AppState extends ChangeNotifier {
         href: a.href,
         rohIcal: a.rohIcal,
       ),
-      patch: hochstufenPatch(),
+      felder: Feld.hochgestuft(),
     );
   }
 
@@ -1255,16 +1261,18 @@ class AppState extends ChangeNotifier {
     try {
       for (final einzelne in zuVerschieben) {
         await _inKette(einzelne.uid, () async {
-          // Frischen Stand nehmen – samt noch nicht gesendeter Änderung, die
-          // damit am Ziel landet und in der Queue erledigt ist.
-          final aktuelle = _findeAufgabe(einzelne.uid) ?? einzelne;
+          // Noch nicht Gesendetes erst am alten Ort abgleichen: So landet der
+          // zusammengeführte Stand samt aktuellem ETag am Ziel.
+          Aufgabe? abgeglichen;
           final ausstehend = _queue.eintragFuer(einzelne.uid);
-          await _caldav.verschiebeAufgabe(
-              aktuelle.kopieMit(rohIcal: ausstehend?.ical), ziel);
-          _entferneLokal(einzelne.uid);
           if (ausstehend != null) {
+            abgeglichen = await _verarbeiteAenderung(ausstehend);
             await _merkeVor(() => _queue.bestaetige(ausstehend));
           }
+          final aktuelle =
+              abgeglichen ?? _findeAufgabe(einzelne.uid) ?? einzelne;
+          await _caldav.verschiebeAufgabe(aktuelle, ziel);
+          _entferneLokal(einzelne.uid);
         });
       }
       await aufgabenNeuLaden();
@@ -1344,21 +1352,22 @@ class AppState extends ChangeNotifier {
   Future<void> _aendereUndSpeichere(
     String uid, {
     required Aufgabe Function(Aufgabe) lokal,
-    required IcalPatch patch,
+    required Feldaenderungen felder,
   }) {
     final aufgabe = aufgabeMitUid(uid);
     if (aufgabe == null) return Future.value();
 
     _ersetzeAufgabe(lokal(aufgabe));
     notifyListeners();
-    return _speichereNur(uid, patch);
+    return _speichereNur(uid, felder);
   }
 
-  /// Reiht nur das Speichern eines Patches in die Kette der UID ein – ohne
+  /// Reiht nur das Speichern geänderter Felder in die Kette der UID ein – ohne
   /// lokale Änderung und ohne notifyListeners. Der lokale Stand muss also
   /// bereits gesetzt sein (z.B. beim Umsortieren, wo alle Werte auf einmal
   /// lokal geändert und nur einmal gezeichnet werden).
-  Future<void> _speichereNur(String uid, IcalPatch patch) {
+  Future<void> _speichereNur(String uid, Feldaenderungen felder) {
+    final patch = felderPatch(felder);
     _speichernBegonnen();
     return _inKette(uid, () async {
       // Frischen Stand nehmen: Ein vorheriges Update in der Kette kann
@@ -1381,6 +1390,7 @@ class AppState extends ChangeNotifier {
               href: ausstehend.href,
               ical: neuesIcal,
               ifMatch: ausstehend.ifMatch,
+              felder: felder,
             ));
         _zeigeStand(neuesIcal, aktuelle);
         unawaited(_synchronisiere());
@@ -1401,6 +1411,7 @@ class AppState extends ChangeNotifier {
               href: aktuelle.href.toString(),
               ical: neuesIcal,
               ifMatch: aktuelle.etag,
+              felder: felder,
             ));
         _zeigeStand(neuesIcal, aktuelle);
         if (!_istNetzwerkfehler(fehler)) {
