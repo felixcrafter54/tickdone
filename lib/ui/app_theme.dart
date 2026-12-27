@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Semantische Farbpalette als ThemeExtension – hell UND dunkel.
 /// Zugriff in Widgets über `context.farben`.

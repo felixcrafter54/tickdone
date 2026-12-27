@@ -40,7 +40,7 @@ kompatibel u. a. mit jtx Board und anderen CalDAV-Clients.
 
 ## Bauen & Starten
 
-Voraussetzung: **Flutter 3.44.4** (siehe `pubspec.yaml`).
+Voraussetzung: **Flutter 3.50.4** (siehe `pubspec.yaml`).
 
 ```bash
 flutter pub get
