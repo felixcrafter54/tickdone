@@ -543,6 +543,62 @@ void main() {
       expect(state.aufgabenFehler, isNull);
     });
 
+    group('und hier nur umsortiert: bleibt gelöscht', () {
+      setUp(() => server.lege(
+          '/a/u2.ics', neuesVTodoIcal(uid: 'u2', titel: 'Zweite')));
+
+      Future<void> pruefe(AppState state) async {
+        await ruhe();
+        expect(server.dateien.keys, ['/a/u2.ics']);
+        expect(state.aufgaben.map((a) => a.uid), ['u2']);
+        expect(state.ausstehendeAnzahl, 0);
+        expect(state.aufgabenFehler, isNull);
+        // Auch nach einem Offline-Neustart nicht wieder da.
+        server.erreichbar = false;
+        expect((await neuerState()).aufgaben.map((a) => a.uid), ['u2']);
+      }
+
+      test('online', () async {
+        final state = await geladenerState();
+        server.dateien.remove('/a/u1.ics');
+        await state.ordneAufgabenNeu(0, 1);
+        await pruefe(state);
+      });
+
+      test('offline', () async {
+        final state = await geladenerState();
+        server.erreichbar = false;
+        await state.ordneAufgabenNeu(0, 1);
+        expect(state.ausstehendeAnzahl, 2);
+        server.erreichbar = true;
+        server.dateien.remove('/a/u1.ics');
+        await state.synchronisiereJetzt();
+        await pruefe(state);
+      });
+
+      test('umsortiert UND bearbeitet: Bearbeitung bleibt erhalten', () async {
+        final state = await geladenerState();
+        server.erreichbar = false;
+        await state.ordneAufgabenNeu(0, 1);
+        await state.setzeTitel('u1', 'Eigen');
+        server.erreichbar = true;
+        server.dateien.remove('/a/u1.ics');
+        await state.synchronisiereJetzt();
+        expect(amServer('/a/u1.ics').titel, 'Eigen');
+      });
+
+      test('offline neu angelegt und umsortiert wird angelegt', () async {
+        final state = await geladenerState();
+        server.erreichbar = false;
+        await state.erstelleAufgabe('Neu');
+        await state.ordneAufgabenNeu(0, 2);
+        server.erreichbar = true;
+        await state.synchronisiereJetzt();
+        expect(server.dateien, hasLength(3));
+        expect(state.ausstehendeAnzahl, 0);
+      });
+    });
+
     test('auch mit "%40" im Dateinamen', () async {
       const pfad = '/a/x@tickdone.ics';
       server.lege(pfad, neuesVTodoIcal(uid: 'x', titel: 'Alt'));

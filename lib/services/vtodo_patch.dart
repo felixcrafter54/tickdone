@@ -80,6 +80,11 @@ abstract final class Feld {
       };
 
   static Feldaenderungen hochgestuft() => {_hochgestuft: true};
+
+  /// Ob NUR die Reihenfolge geändert wurde – keine inhaltliche Bearbeitung.
+  /// Beim Umsortieren bekommen auch unbeteiligte Aufgaben neue Werte.
+  static bool nurReihenfolge(Feldaenderungen felder) =>
+      felder.length == 1 && felder.containsKey(_sortierung);
 }
 
 /// Wendet alle [felder] auf ein iCalendar an; alles andere bleibt erhalten.

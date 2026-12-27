@@ -179,8 +179,9 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  /// Sendet eine ausstehende Änderung. Liefert den neuen Serverstand (null
-  /// beim Löschen).
+  /// Sendet eine ausstehende Änderung. Liefert den neuen Serverstand – null
+  /// beim Löschen, oder wenn die Aufgabe am Server gelöscht wurde und hier
+  /// nur umsortiert war (dann bleibt sie gelöscht).
   Future<Aufgabe?> _verarbeiteAenderung(AusstehendeAenderung aenderung) async {
     final href = Uri.parse(aenderung.href);
     if (aenderung.art == AenderungsArt.loeschen) {
@@ -188,13 +189,22 @@ class AppState extends ChangeNotifier {
       return null;
     }
     final felder = aenderung.felder;
-    final gespeichert = await _caldav.schreibeRoh(
-      href,
-      aenderung.ical!,
-      ifMatch: aenderung.ifMatch,
-      ifNoneMatch: aenderung.neu,
-      beiKonflikt: felder == null ? null : felderPatch(felder),
-    );
+    final Aufgabe gespeichert;
+    try {
+      gespeichert = await _caldav.schreibeRoh(
+        href,
+        aenderung.ical!,
+        ifMatch: aenderung.ifMatch,
+        ifNoneMatch: aenderung.neu,
+        beiKonflikt: felder == null ? null : felderPatch(felder),
+        neuAnlegen: aenderung.neu ||
+            felder == null ||
+            !Feld.nurReihenfolge(felder),
+      );
+    } on AmServerGeloescht {
+      _entferneLokal(aenderung.uid);
+      return null;
+    }
     _ersetzeAufgabe(gespeichert);
     return gespeichert;
   }
@@ -1268,6 +1278,7 @@ class AppState extends ChangeNotifier {
           if (ausstehend != null) {
             abgeglichen = await _verarbeiteAenderung(ausstehend);
             await _merkeVor(() => _queue.bestaetige(ausstehend));
+            if (abgeglichen == null) return; // am Server gelöscht
           }
           final aktuelle =
               abgeglichen ?? _findeAufgabe(einzelne.uid) ?? einzelne;
@@ -1397,11 +1408,17 @@ class AppState extends ChangeNotifier {
         return;
       }
       try {
-        final gespeichert = await _caldav.speichereAenderung(aktuelle, patch);
+        final gespeichert = await _caldav.speichereAenderung(aktuelle, patch,
+            neuAnlegen: !Feld.nurReihenfolge(felder));
         _ersetzeAufgabe(gespeichert);
         unawaited(_speichereSnapshot());
         // Erfolgreich = online: evtl. aufgestaute Änderungen nachziehen.
         unawaited(_synchronisiere());
+      } on AmServerGeloescht {
+        // Woanders gelöscht, hier nur umsortiert: Löschung übernehmen.
+        _entferneLokal(uid);
+        notifyListeners();
+        unawaited(_speichereSnapshot());
       } catch (fehler) {
         // Änderung NIE verwerfen/zurückrollen – für später vormerken (offline
         // ODER sonstiger Fehler). Die lokale (optimistische) Anzeige bleibt so

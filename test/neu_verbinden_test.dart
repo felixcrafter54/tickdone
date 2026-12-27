@@ -77,7 +77,8 @@ class FakeCalDav extends CalDavService {
   Future<Aufgabe> schreibeRoh(Uri href, String ical,
       {String? ifMatch,
       bool ifNoneMatch = false,
-      IcalPatch? beiKonflikt}) async {
+      IcalPatch? beiKonflikt,
+      bool neuAnlegen = true}) async {
     final neu = Aufgabe.ausICalendar(ical, etag: 'e2', href: href)!;
     geschrieben.add(neu.titel);
     return neu;
